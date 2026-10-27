@@ -12,6 +12,9 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** SDK v1 entry; registration, resources and configuration belong to this ZIP. */
+/** Shown in diagnostics; kept in sync with media-plugin/plugin.json by PluginProfileSelectionTest. */
+internal const val PLUGIN_BUILD = "1.3.4/16"
+
 class MediaIntegrationsPlugin : AmppPlugin() {
     private lateinit var runtime: PluginContext
     private lateinit var store: MediaSettingsStore
@@ -23,7 +26,13 @@ class MediaIntegrationsPlugin : AmppPlugin() {
     override fun onLoad(context: PluginContext) {
         runtime = context
         MediaRuntime.context = context
-        PluginProfiles.load(context)
+        val hostBuild = "${context.hostVersionName}/${context.hostVersionCode}"
+        runCatching { PluginProfiles.load(context) }.onFailure {
+            runCatching { MediaDiag.start(context.dataDirectory, hostBuild, "none", PLUGIN_BUILD) }
+            MediaDiag.event("startup", "no usable profile; plugin refuses this host", it, key = null)
+            throw it
+        }
+        MediaDiag.start(runCatching { context.dataDirectory }.getOrNull(), hostBuild, PluginProfiles.selectedAsset ?: "?", PLUGIN_BUILD)
         store = MediaSettingsStore(context.dataDirectory)
         configured = store.read()
         PopupGlassStyle.current = configured.popupGlassStyle
@@ -42,18 +51,30 @@ class MediaIntegrationsPlugin : AmppPlugin() {
         val loader = runtime.hostClassLoader
         val build = TargetBuild(runtime.hostPackageName, runtime.hostVersionName, runtime.hostVersionCode)
         val text = MediaSettingsText.forLanguage(app.resources.configuration.locales[0].language)
+        // Contract self-check off the main thread: one log line lists every profile symbol this host lacks.
+        Thread({
+            val broken = PluginProfiles.selfCheck()
+            MediaDiag.event("self-check", if (broken.isEmpty()) "all profile contracts resolve"
+                else "${broken.size} unresolved contract(s): ${broken.joinToString(", ")}", key = null)
+        }, "AM media plugin self-check").apply { isDaemon = true }.start()
         fun install(name: String, enabled: Boolean, claim: String, action: () -> TargetCapabilityInstall) {
             if (!enabled) { status += "$name: ${text.disabled}"; return }
-            runCatching {
-                val resource = runtime.claimResource(claim, true)
-                val result = try { action() } catch (error: Throwable) { resource.close(); throw error }
-                if (result is TargetCapabilityInstall.Unsupported) resource.close()
-                status += "$name: ${result.message}"
-                runtime.log("$name: ${result.message}", null)
-            }.onFailure {
-                status += "$name: ${it.message ?: text.startupFailed}"
-                runtime.log("$name startup failed", it)
-            }
+            MediaDiag.capability = name
+            try {
+                runCatching {
+                    val resource = runtime.claimResource(claim, true)
+                    val result = try { action() } catch (error: Throwable) { resource.close(); throw error }
+                    if (result is TargetCapabilityInstall.Unsupported) resource.close()
+                    status += "$name: ${result.message}"
+                    runtime.log("$name: ${result.message}", null)
+                    MediaDiag.event("capability", "$name -> ${if (result is TargetCapabilityInstall.Active) "ACTIVE" else "UNSUPPORTED"}: ${result.message}", key = null)
+                }.onFailure {
+                    // Fail open: one capability's install failure never stops the others or the host.
+                    status += "$name: ${it.message ?: text.startupFailed}"
+                    runtime.log("$name startup failed", it)
+                    MediaDiag.event("capability", "$name -> FAILED (skipped, host unchanged)", it, key = null)
+                }
+            } finally { MediaDiag.capability = null }
         }
         install("Player artwork recovery", true, "shared:applemusic-player-artwork-measurement") {
             PlayerArtworkRecovery(build).install()
@@ -104,6 +125,17 @@ class MediaIntegrationsPlugin : AmppPlugin() {
         }
         install(text.playerAppearance, configured.playerHandle || configured.systemCorners, "shared:applemusic-player-page-chrome") {
             PlayerPageChromeIntegration(build, configured.playerHandle, configured.systemCorners).install()
+        }
+        install(text.autoTransition, configured.autoTransition, "shared:applemusic-auto-transition") {
+            AutoTransitionIntegration(build, loader,
+                enabled = { store.read().autoTransition },
+                defaultDurationSec = { store.read().autoTransitionDuration },
+                speedMatch = { store.read().autoTransitionSpeedMatch },
+                animate = { store.read().autoTransitionAnimate },
+            ).install()
+        }
+        runCatching {
+            FileLogger.init(app)
         }
     }
     override fun onStop() { runtime.log("Media plugin stopped; registered callbacks and provider released", null) }
@@ -159,7 +191,7 @@ class MediaIntegrationsPlugin : AmppPlugin() {
                 setPadding(0, 0, dp(40), dp(12))
             })
         }
-        option(text.lyricon, draft.lyricon) { state, enabled -> state.copy(lyricon = enabled) }
+        if (runtime.hostVersionCode < 1613) option(text.lyricon, draft.lyricon) { state, enabled -> state.copy(lyricon = enabled) }
         option(text.iosControls, draft.iosControls, text.iosControlsDescription) { state, enabled -> state.copy(iosControls = enabled) }
         option(text.sharing, draft.sharing, text.sharingDescription) { state, enabled -> state.copy(sharing = enabled) }
         option(text.playerGlass, draft.playerGlass, text.playerGlassDescription) { state, enabled -> state.copy(playerGlass = enabled) }
@@ -192,6 +224,15 @@ class MediaIntegrationsPlugin : AmppPlugin() {
             state.copy(volumeBar = enabled && !oplus)
         }
         option(text.contentDownloads, draft.contentDownloads, text.contentDownloadsDescription) { state, enabled -> state.copy(contentDownloads = enabled) }
+        // ---- Auto-Transition (AI DJ) ----
+        option(text.autoTransition, draft.autoTransition, text.autoTransitionDescription) { state, enabled -> state.copy(autoTransition = enabled) }
+        layout.addView(TextView(context).apply {
+            this.text = "过渡时长和起点由歌曲分析自动决定，不再固定为某个秒数。"
+            textSize = 13f
+            setPadding(0, dp(4), 0, dp(8))
+        })
+        option(text.autoTransitionSpeedMatch, draft.autoTransitionSpeedMatch) { state, enabled -> state.copy(autoTransitionSpeedMatch = enabled) }
+        option(text.autoTransitionAnimate, draft.autoTransitionAnimate) { state, enabled -> state.copy(autoTransitionAnimate = enabled) }
         saveButton.setOnClickListener { persist() }
         layout.addView(saveButton)
         layout.addView(TextView(context).apply { this.text = text.currentRun + "\n" + status.joinToString("\n"); textSize = 14f; setPadding(0, dp(16), 0, 0) })
