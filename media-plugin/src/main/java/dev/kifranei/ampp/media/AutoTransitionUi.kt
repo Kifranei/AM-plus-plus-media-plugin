@@ -44,7 +44,7 @@ internal object AutoTransitionUi {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (param.throwable != null) return
                     val view = param.args[0] as? View ?: return
-                    main.post { injectButton(view, packageName) }
+                    scheduleInject(view, packageName)
                 }
             }, scope)
             runCatching {
@@ -70,6 +70,22 @@ internal object AutoTransitionUi {
             ?.let { it as? android.content.res.ColorStateList }?.defaultColor
     }.getOrNull() ?: Color.TRANSPARENT
 
+    /** Exact on-screen color of a native button (includes its translucency). */
+    private fun renderedColor(view: View): Int = runCatching {
+        if (view.width <= 0 || view.height <= 0) return 0
+        val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(bitmap))
+        // Sample only the pill's left/right body, never the centered icon.
+        val xs = intArrayOf(view.width / 8, view.width * 7 / 8)
+        val y = view.height / 2
+        var a = 0L; var r = 0L; var g = 0L; var b = 0L; var n = 0
+        for (x in xs) {
+            val c = bitmap.getPixel(x.coerceIn(0, view.width - 1), y.coerceIn(0, view.height - 1))
+            a += c ushr 24; r += (c shr 16) and 0xff; g += (c shr 8) and 0xff; b += c and 0xff; n++
+        }
+        ((a / n).toInt() shl 24) or ((r / n).toInt() shl 16) or ((g / n).toInt() shl 8) or (b / n).toInt()
+    }.getOrDefault(0)
+
     private fun setCardActive(view: View, active: Boolean, activeBg: Int, inactiveBg: Int,
                              activeBgDrawable: android.graphics.drawable.Drawable?,
                              inactiveBgDrawable: android.graphics.drawable.Drawable?,
@@ -89,11 +105,21 @@ internal object AutoTransitionUi {
         }
     }
 
-    private fun injectButton(root: View, packageName: String) {
+    /** Queue pages often exist before the 3-button row is laid out; retry until it is ready. */
+    private fun scheduleInject(root: View, packageName: String, attempt: Int = 0) {
+        main.postDelayed({
+            if (root.findViewWithTag<View>(TAG_MARKER) == null && !injectButton(root, packageName) &&
+                attempt < 20) {
+                scheduleInject(root, packageName, attempt + 1)
+            }
+        }, if (attempt == 0) 0L else 120L)
+    }
+
+    private fun injectButton(root: View, packageName: String): Boolean {
         // 清除所有旧版本残留按钮（可能有多个）
         root.findViewWithTag<View>(TAG_MARKER)?.let { (it.parent as? ViewGroup)?.removeView(it) }
 
-        if (root.findViewWithTag<View>(TAG_MARKER) != null) return
+        if (root.findViewWithTag<View>(TAG_MARKER) != null) return true
         val context = root.context
         val dp = { v: Int -> TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), context.resources.displayMetrics).toInt() }
         val screenHeight = context.resources.displayMetrics.heightPixels
@@ -134,7 +160,7 @@ internal object AutoTransitionUi {
         }
         if (container == null || container !is LinearLayout || container.childCount < 3) {
             FileLogger.log("UI container not found/invalid (shuffle/repeat ids: $shuffleId/$repeatId, container=${container?.javaClass?.simpleName})")
-            return
+            return false
         }
 
         // 直接复用 Apple Music 原生 layout_player_button（MaterialCardView + ripple），
@@ -148,23 +174,23 @@ internal object AutoTransitionUi {
             val id = context.resources.getIdentifier(name, "color", packageName)
             if (id != 0) context.resources.getColor(id, context.theme) else fallback
         }.getOrDefault(fallback)
-        val activeBg = cardColor(activeSource ?: container).takeIf { it != 0 }
+        // Copy the exact on-screen material of the native button directly to the left
+        // (infinity), not the active/inactive samples of unrelated buttons.
+        val neighbor = nativeChildren.lastOrNull()
+        val neighborIcon = neighbor
+            ?.findViewById<ImageView>(context.resources.getIdentifier("button_off", "id", packageName))
+            ?.imageTintList?.defaultColor
+            ?: neighbor?.findViewById<ImageView>(context.resources.getIdentifier("button_off", "id", packageName))
+                ?.imageTintList?.defaultColor
+            ?: Color.BLACK
+        val neighborBg = cardColor(neighbor ?: container).takeIf { it != 0 }
+            ?: neighbor?.let(::renderedColor)?.takeIf { Color.alpha(it) > 0 }
             ?: vibrant("player_vibrant_secondary", Color.parseColor("#D6E2FF"))
-        val inactiveBg = cardColor(inactiveSource ?: container).takeIf { it != 0 }
-            ?: vibrant("player_vibrant_quarternary", Color.parseColor("#14FFFFFF"))
-        val activeBgDrawable = activeSource?.background?.constantState?.newDrawable()?.mutate()
-        val inactiveBgDrawable = inactiveSource?.background?.constantState?.newDrawable()?.mutate()
-        val activeIcon = nativeChildren.firstOrNull { it.isActivated }
-            ?.findViewById<ImageView>(context.resources.getIdentifier("button_off", "id", packageName))
-            ?.imageTintList?.defaultColor ?: Color.BLACK
-        val inactiveIcon = nativeChildren.getOrNull(1)
-            ?.findViewById<ImageView>(context.resources.getIdentifier("button_off", "id", packageName))
-            ?.imageTintList?.defaultColor ?: Color.WHITE
-        FileLogger.log("UI native colors activeBg=$activeBg inactiveBg=$inactiveBg activeIcon=$activeIcon inactiveIcon=$inactiveIcon")
+        FileLogger.log("UI native colors neighborBg=$neighborBg neighborIcon=$neighborIcon")
         val pill: View = AutoMixPillView(context).apply {
             tag = TAG_MARKER
-            setNativeColors(activeBg, inactiveBg)
-            setNativeBackgrounds(activeBgDrawable, inactiveBgDrawable)
+            setNativeColors(neighborBg, neighborBg)
+            setNativeIcon(neighborIcon)
             active = enabled
             setOnClickListener {
                 enabled = !enabled
@@ -193,6 +219,7 @@ internal object AutoTransitionUi {
         val index = container.indexOfChild(anchor)
         if (index >= 0) container.addView(pill, index + 1) else container.addView(pill)
         FileLogger.log("UI button injected into ${container.javaClass.simpleName} after ${anchor?.javaClass?.simpleName}")
+        return true
     }
 
     private fun injectPlayerButton(root: View, packageName: String) {
@@ -289,11 +316,14 @@ internal class AutoMixPillView(context: Context) : View(context) {
         set(value) { field = value; invalidate() }
     private var activeColor = Color.parseColor("#74FFFFFF")
     private var inactiveColor = Color.parseColor("#15FFFFFF")
+    private var nativeIcon = Color.BLACK
     private var activeDrawable: android.graphics.drawable.Drawable? = null
     private var inactiveDrawable: android.graphics.drawable.Drawable? = null
     fun setNativeColors(activeBg: Int, inactiveBg: Int) {
         activeColor = activeBg; inactiveColor = inactiveBg; invalidate()
     }
+
+    fun setNativeIcon(color: Int) { nativeIcon = color; invalidate() }
     fun setNativeBackgrounds(active: android.graphics.drawable.Drawable?, inactive: android.graphics.drawable.Drawable?) {
         activeDrawable = active; inactiveDrawable = inactive; invalidate()
     }
@@ -355,24 +385,26 @@ internal class AutoMixPillView(context: Context) : View(context) {
         super.onDraw(canvas)
         val h = height.toFloat()
         val path = android.graphics.Path().apply { addRoundRect(RectF(0f, 0f, width.toFloat(), h), h / 2f, h / 2f, android.graphics.Path.Direction.CW) }
-        canvas.save(); canvas.clipPath(path)
-        backdrop?.let { canvas.drawBitmap(it, null, RectF(0f, 0f, width.toFloat(), h), Paint(Paint.FILTER_BITMAP_FLAG)) }
-        fill.color = if (active) Color.parseColor("#99C9D4F5") else Color.parseColor("#1AFFFFFF")
-        canvas.drawRect(0f, 0f, width.toFloat(), h, fill)
-        canvas.restore()
-        fill.color = Color.TRANSPARENT
+        var bg = if (active) activeColor else inactiveColor
+        if (Color.alpha(bg) < 16) {
+            bg = if (active) Color.argb(45, 255, 255, 255) else Color.argb(18, 255, 255, 255)
+        }
+        // Native background drawable already paints the exact material; only fall back
+        // to manual painting when no native drawable is available.
+        if (background == null) {
+            canvas.save(); canvas.clipPath(path)
+            backdrop?.let { canvas.drawBitmap(it, null, RectF(0f, 0f, width.toFloat(), h), Paint(Paint.FILTER_BITMAP_FLAG)) }
+            fill.color = bg
+            canvas.drawRect(0f, 0f, width.toFloat(), h, fill)
+            canvas.restore()
+            fill.color = Color.TRANSPARENT
+        }
         val r = h * 0.20f
         val cy = h / 2f
         val cx = width / 2f
         val c1 = cx - r * 0.55f
         val c2 = cx + r * 0.55f
-        val bg = if (active) activeColor else inactiveColor
-        runCatching {
-            val d = if (active) activeDrawable else inactiveDrawable
-            if (d != null) { d.setBounds(0, 0, width, height); d.draw(canvas) }
-            else canvas.drawRoundRect(0f, 0f, width.toFloat(), h, h / 2f, h / 2f, fill.apply { color = bg })
-        }.onFailure { canvas.drawRoundRect(0f, 0f, width.toFloat(), h, h / 2f, h / 2f, fill.apply { color = bg }) }
-        val icon = if (active) Color.BLACK else Color.WHITE
+        val icon = nativeIcon
         // 左圆：细描边，半透明
         stroke.color = (icon and 0x00FFFFFF) or (0x99 shl 24)
         stroke.strokeWidth = r * 0.22f
