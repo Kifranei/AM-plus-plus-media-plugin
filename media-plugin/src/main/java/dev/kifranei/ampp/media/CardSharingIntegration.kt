@@ -78,7 +78,8 @@ internal class CardSharingIntegration(
         fun trackCreation(member: Executable, kind: (Any?) -> SharedCardKind?) {
             hook(member, object : PluginMethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (member == viewCreated) addedThisSheet = false
+                    // 每个分享面板创建时重置一次，避免歌词面板的“已注入”状态挡住歌曲面板。
+                    addedThisSheet = false
                     creationStack().add(runCatching { kind(param.thisObject) }.getOrElse {
                         MediaRuntime.log("card_sharing: share sheet classification failed", it); null
                     })

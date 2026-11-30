@@ -276,6 +276,8 @@ internal data class SongAudioAnalysis(
     val barTimesSec: FloatArray? = null,
     /** Apple 节拍时间（秒）。 */
     val beatTimesSec: FloatArray? = null,
+    /** 中频 300~3000Hz 能量占比，用于粗略估计主唱/人声能量；无本地分析时为 null。 */
+    val vocalBandRatio: Float? = null,
 ) {
     /** 是否有足够数据做智能过渡（BPM 或调性任一可用即可）。 */
     val usable: Boolean get() = (bpm != null && bpm > 0f) || !key.isNullOrBlank()

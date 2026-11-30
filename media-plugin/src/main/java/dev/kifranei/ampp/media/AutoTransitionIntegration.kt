@@ -56,7 +56,8 @@ internal class AutoTransitionIntegration(
     private var gainController: Runnable? = null
     private var transitionCurve: FadeCurve = FadeCurve.GENTLE
     private var transitionDurationMs: Long = 0L
-    @Volatile private var crossfadeStartTimeMs = 0L  // crossfade 开始时间（用于计算正确进度）
+    @Volatile private var crossfadeStartTimeMs = 0L
+    @Volatile private var lastTransitionEndMs = 0L  // crossfade 开始时间（用于计算正确进度）
     @Volatile private var exoMediaPlayer: Any? = null
     @Volatile private var lastPositionMs: Long = 0L
     @Volatile private var lastDurationMs: Long = 0L
@@ -231,15 +232,23 @@ internal class AutoTransitionIntegration(
                             analysis.current = latestLocalAnalysis
                             flog("prepareForCrossFade 兜底 current: bpm=${latestLocalAnalysis!!.bpm} key=${latestLocalAnalysis!!.key}")
                         }
-                        var plan = TransitionPlanner.plan(analysis.current, analysis.next, 8)
+                        var plan = TransitionPlanner.plan(analysis.current, analysis.next, defaultDurationSec())
             plan = applyAppleCue(plan, analysis.current)
                         activePlan = plan
+                        if (plan.durationSec <= 0) {
+                            crossfadeInProgress = false
+                            setCrossFadeDurationField(param.thisObject, 0)
+                            AutoTransitionProgressBar.setTransitionActive(false)
+                            flog("prepareForCrossFade: 跳过过渡 (${plan.reason})")
+                            return
+                        }
                         crossfadeInProgress = true
                         crossfadeStartTimeMs = android.os.SystemClock.elapsedRealtime()
                         BassSwapProcessor.reset()  // 重置低频交换滤波器状态
                         // 播放条辉光和 Mixing 标签的呼吸节奏跟随当前歌曲 BPM
                         AutoTransitionProgressBar.setBpm(analysis.current?.bpm)
-                        AutoTransitionProgressBar.setTransitionActive(true)
+                        val maxAnimMs = (plan.durationSec * 1000L + 3000L).coerceIn(4000L, 33_000L)
+                        AutoTransitionProgressBar.setTransitionActive(true, maxAnimMs)
                         // 过渡总超时兜底：durationSec+8s 内 maybeStart false 没来就强制结束
                         transitionEndRunnable?.let { coverHoldHandler.removeCallbacks(it) }
                         val endRunnable = Runnable { finalizeCoverTransition() }
@@ -252,16 +261,11 @@ internal class AutoTransitionIntegration(
                         // 写入引擎字段：prepareForCrossFade 在 maybeStartCrossFading 内部被调用，
                         // 引擎随后读取 crossFadeDuration 字段——在这里写（09:53 验证 crossfade 正常不提前结束）
                         setCrossFadeDurationField(param.thisObject, plan.durationSec)
-                        // 设置 crossingTimeUs（微秒，float）：doCrossFade 完成路径的触发条件。
-                        // 反编译确认：crossingTimeUs > 0 且 < 下一首时长时，doCrossFade 走完成路径，
-                        // fadeIn 歌曲播放到 crossingTimeUs 时 crossfade 结束。fallback 路径下此值默认为 0，
-                        // 导致完成路径永不触发，maybeStart true 卡死（日志铁证：持续 6 分钟）。
-                        runCatching {
-                            val f = param.thisObject.javaClass.getDeclaredField("crossingTimeUs")
-                            f.isAccessible = true
-                            f.setFloat(param.thisObject, plan.durationSec * 1_000_000f)
-                            flog("crossingTimeUs -> ${plan.durationSec}s (触发完成路径)")
-                        }.onFailure { flog("set crossingTimeUs failed: ${it.message}") }
+                        // fallback 路径：crossingTimeUs 必须为 0（它是 fadeOut 绝对时间点，
+                        // 写 duration 会让 doCrossFade 提前误判阶段），真实时长写到 transitionsMap。
+                        writeFieldSafe(param.thisObject, "crossingTimeUs", 0f)
+                        syncTransitionsDuration(param.thisObject, plan.durationSec * 1_000_000L)
+                        flog("crossingTimeUs=0, transitionsDuration=${plan.durationSec}s")
                         // 首静音/Intro 跳过：如果下一首开头有较长静音或 intro，
                         // 反射设置 fadeInPeriodHolder 的起始位置，跳过空白段。
                         // 取首静音和 intro 结束位置的较大值（至少 1 秒才跳过）。
@@ -271,8 +275,9 @@ internal class AutoTransitionIntegration(
                             skipNextSongIntro(param.args[1], skipSec)
                             flog("skip intro(prepare): ${"%.1f".format(skipSec)}s (plan ${activePlan?.mode?.name})")
                         }
-                        // 只对 fadeIn 单个 renderer 设置速度，避免全局 PlaybackParameters 导致双渲染 AudioTrack glitch。
-                        if (plan.needsSpeedMatch && speedMatch()) applyRendererSpeed(param.thisObject, param.args.getOrNull(1), plan.speedRatio)
+                        // 不在这里做实时 time-stretch：ExoPlayer 的 PlaybackParameters 会在
+                        // 双渲染交叉淡化时产生收音机式杂音。改为由 TransitionPlanner 的
+                        // “小节对齐 + 不兼容短切”策略完成节拍衔接。
                     }
                 }, scope).let { if (it) applied++ }
             }
@@ -310,9 +315,13 @@ internal class AutoTransitionIntegration(
                         // 每次都用最新的 current/next 重算 plan（不只是 changed 时）
                         // 因为 current 可能在兜底后才变成非 null，需要立即重算并写入字段
                         if (analysis.current != null) {
-                            var plan = TransitionPlanner.plan(analysis.current, analysis.next, 8)
+                            var plan = TransitionPlanner.plan(analysis.current, analysis.next, defaultDurationSec())
             plan = applyAppleCue(plan, analysis.current)
                             activePlan = plan
+                            if (plan.durationSec <= 0) {
+                                param.result = false
+                                return
+                            }
                             AutoTransitionProgressBar.setBpm(analysis.current?.bpm)
                             if (plan.durationSec != lastPlanSec) {
                                 lastPlanSec = plan.durationSec
@@ -335,7 +344,7 @@ internal class AutoTransitionIntegration(
                         if (result != lastResult) {
                             lastResult = result
                             flog("maybeStartCrossFading -> $result")
-                            if (result == true) {
+                            if (result == true && (activePlan?.durationSec ?: 0) > 0) {
                                 val planNow = activePlan
                                 AutoMixEqualizer.start(
                                     (planNow?.durationSec ?: 8) * 1000L,
@@ -517,7 +526,7 @@ internal class AutoTransitionIntegration(
                         if (param.throwable != null || !runtimeEnabled) return
                         // 实时计算，不依赖 activePlan（调用时机可能早于 activePlan 设置）
                         val sec = activePlan?.durationSec
-                            ?: TransitionPlanner.plan(analysis.current, analysis.next, 8).durationSec
+                            ?: TransitionPlanner.plan(analysis.current, analysis.next, defaultDurationSec()).durationSec
                         param.result = sec
                         if (sec != lastLoggedSec) {
                             lastLoggedSec = sec
@@ -540,7 +549,7 @@ internal class AutoTransitionIntegration(
                         if (param.throwable != null || !runtimeEnabled) return
                         // 实时计算 plan：从 analysis.current/next 算动态时长，不依赖 activePlan
                         val sec = activePlan?.durationSec
-                            ?: TransitionPlanner.plan(analysis.current, analysis.next, 8).durationSec
+                            ?: TransitionPlanner.plan(analysis.current, analysis.next, defaultDurationSec()).durationSec
                         param.result = sec
                         if (sec != lastCtxSec) {
                             lastCtxSec = sec
@@ -579,6 +588,13 @@ internal class AutoTransitionIntegration(
                         }
                         flog("cover: setImageDrawable called viewId=${view.id} targetId=$targetId")
                         if (isSettingCover[view] == true) return  // 正在设置 transition，让原方法执行
+                        // 已经拦截了新封面、等待溶解期间，宿主的任何再次 setImageDrawable
+                        // 都必须继续挡住；否则会在动画开始前闪一帧新封面。
+                        if (pendingNewCover != null || coverRegional != null) {
+                            flog("cover: 等待溶解期间阻止 setImageDrawable")
+                            param.result = null
+                            return
+                        }
                         // 捕获 rootView 给 ProgressBar 用于查找音质标签
                         AutoTransitionProgressBar.setRootView(view.rootView)
 
@@ -614,6 +630,11 @@ internal class AutoTransitionIntegration(
                                 flog("cover: 白屏占位，使用底栏封面缓存直接显示 ${bmp.width}x${bmp.height} song=$song alpha=${view.alpha}")
                                 return
                                 }
+                                // 没有缓存时也不能让白色/空占位落到界面上，
+                                // 否则切歌开始前会闪一帧白图（录屏逐帧确认）。
+                                param.result = null
+                                flog("cover: 白屏占位无缓存，保持旧封面")
+                                return
                             }
                         }
 
@@ -631,7 +652,8 @@ internal class AutoTransitionIntegration(
                             if (currentCoverDrawable != null && currentCoverDrawable !== newDrawable && pendingNewCover == null) {
                                 // 手动切歌（未进入 crossfade、且当前曲离结束还很远）不要触发 AutoMix 动画。
                                 if (!crossfadeInProgress && lastDurationMs > 0L &&
-                                    lastDurationMs - lastPositionMs > 15_000L
+                                    lastDurationMs - lastPositionMs > 15_000L &&
+                                    android.os.SystemClock.elapsedRealtime() - lastTransitionEndMs > 5_000L
                                 ) {
                                     flog("cover: 手动切歌，跳过过渡动画")
                                     currentCoverDrawable = newDrawable.constantState?.newDrawable()?.mutate() ?: newDrawable
@@ -673,7 +695,6 @@ internal class AutoTransitionIntegration(
                                 val new = pendingNewCover
                                 if (old != null && new != null) {
                                     waitingForCover = false
-                                    runCatching { AutoTransitionProgressBar.setTransitionActive(true) }
                                     view.post {
                                         runCatching { triggerCoverDissolve(v, old, new) }
                                     }
@@ -751,11 +772,22 @@ internal class AutoTransitionIntegration(
                             val targetId = view.resources.getIdentifier(imageId, "id", build.packageName)
                             if (view.id != targetId) return
                             val bitmap = param.args[0] as? android.graphics.Bitmap ?: return
-                            if (isSettingCover[view] == true || coverDissolve != null) return
+                            if (isSettingCover[view] == true) return
+                            if (pendingNewCover != null || coverRegional != null) {
+                                param.result = null
+                                flog("cover: setImageBitmap 等待溶解期间阻止")
+                                return
+                            }
                             val previous = view.drawable ?: return
                             val incoming = android.graphics.drawable.BitmapDrawable(view.resources, bitmap)
+                            if (isBlankArtwork(incoming)) {
+                                param.result = null
+                                flog("cover: setImageBitmap 空白占位，保持旧封面")
+                                return
+                            }
                             if (!crossfadeInProgress && lastDurationMs > 0L &&
-                                lastDurationMs - lastPositionMs > 15_000L
+                                lastDurationMs - lastPositionMs > 15_000L &&
+                                android.os.SystemClock.elapsedRealtime() - lastTransitionEndMs > 5_000L
                             ) {
                                 currentCoverDrawable = incoming.constantState?.newDrawable()?.mutate() ?: incoming
                                 flog("cover: 手动切歌(setImageBitmap)，跳过过渡动画")
@@ -770,7 +802,6 @@ internal class AutoTransitionIntegration(
                             coverView = view
                             waitingForCover = false
                             AutoTransitionProgressBar.setRootView(view.rootView)
-                            AutoTransitionProgressBar.setTransitionActive(true)
                             param.result = null
                             view.post { runCatching { triggerCoverDissolve(view, oldCopy, newCopy) } }
                             val visualEndDelay = ((activePlan?.durationSec ?: 8) * 1000L + 2_000L)
@@ -954,7 +985,31 @@ internal class AutoTransitionIntegration(
             return android.graphics.Color.alpha(c) == 0 ||
                 (android.graphics.Color.red(c) > 245 && android.graphics.Color.green(c) > 245 && android.graphics.Color.blue(c) > 245)
         }
-        return d.intrinsicWidth <= 1 && d.intrinsicHeight <= 1
+        if (d.intrinsicWidth <= 1 && d.intrinsicHeight <= 1) return true
+        // Apple 有时用一张纯白 BitmapDrawable 占位，intrinsic 尺寸正常，
+        // 只看尺寸/ColorDrawable 会漏掉，导致溶解先溶到白图再出真封面。
+        val bmp = when (d) {
+            is android.graphics.drawable.BitmapDrawable -> d.bitmap
+            else -> runCatching { drawableToBitmap(d, 32, 32) }.getOrNull()
+        } ?: return false
+        if (bmp.width <= 0 || bmp.height <= 0) return true
+        var blank = 0; var total = 0
+        val stepX = (bmp.width / 24).coerceAtLeast(1)
+        val stepY = (bmp.height / 24).coerceAtLeast(1)
+        var y = 0
+        while (y < bmp.height) {
+            var x = 0
+            while (x < bmp.width) {
+                val c = bmp.getPixel(x, y)
+                total++
+                if (android.graphics.Color.alpha(c) < 12 ||
+                    (android.graphics.Color.red(c) > 242 && android.graphics.Color.green(c) > 242 && android.graphics.Color.blue(c) > 242)
+                ) blank++
+                x += stepX
+            }
+            y += stepY
+        }
+        return total > 0 && blank.toFloat() / total > 0.82f
     }
 
     private fun triggerCoverDissolve(view: android.widget.ImageView, oldCover: android.graphics.drawable.Drawable, newCover: android.graphics.drawable.Drawable) {
@@ -969,10 +1024,11 @@ internal class AutoTransitionIntegration(
                 noiseBitmap = generateFbmNoiseBitmap(512, 512, scale = 12f)
             }
             val dissolve = RegionalDissolveDrawable(oldBitmap, newBitmap, noiseBitmap!!)
-            // 旧封面叠在封面 ImageView 的同一父容器里，盖住宿主的闪烁/空白占位；
-            // 溶解只作用在这个叠层上，宿主的封面在动画结束前保持旧图。
             val overlay = ensureCoverOverlay(view, oldCover) ?: return@runCatching
             overlay.setImageDrawable(dissolve)
+            overlay.alpha = 1f
+            overlay.visibility = android.view.View.VISIBLE
+            overlay.elevation = view.elevation + 1f
             isSettingCover[view] = true
             view.setImageDrawable(oldCover)
             isSettingCover[view] = false
@@ -986,14 +1042,28 @@ internal class AutoTransitionIntegration(
                     1f,
                 )
             }.getOrDefault(1f).coerceAtLeast(0.1f)
-            val dur = (3_200L / scale).toInt().coerceAtLeast(800)
+            // 封面溶解是固定的 1.45s 视觉动画，不随 0~30s 音频过渡变慢；
+            // 否则长过渡时封面像直接跳图，看不出动画。
+            val dur = (2_900L / scale).toInt().coerceIn(1_400, 3_600)
+            overlay.scaleX = 0.982f
+            overlay.scaleY = 0.982f
+            overlay.animate()
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(dur.toLong())
+                .setInterpolator(android.view.animation.DecelerateInterpolator(1.8f))
+                .start()
             val animator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
                 duration = dur.toLong()
+                interpolator = android.view.animation.DecelerateInterpolator(1.35f)
                 addUpdateListener { dissolve.progress = it.animatedValue as Float }
                 addListener(object : android.animation.AnimatorListenerAdapter() {
                     override fun onAnimationEnd(animation: android.animation.Animator) {
                         runCatching {
-                            coverOverlayView?.let { ov -> (ov.parent as? android.view.ViewGroup)?.removeView(ov) }
+                            coverOverlayView?.let { ov ->
+                                ov.animate().cancel()
+                                (ov.parent as? android.view.ViewGroup)?.removeView(ov)
+                            }
                             coverOverlayView = null
                             isSettingCover[view] = true
                             if (isBlankBitmap(newBitmap)) {
@@ -1004,6 +1074,11 @@ internal class AutoTransitionIntegration(
                             isSettingCover[view] = false
                             currentCoverDrawable = newCover.constantState?.newDrawable()?.mutate() ?: newCover
                             if (coverRegional === dissolve) coverRegional = null
+                            if (!crossfadeInProgress) {
+                                pendingNewCover = null
+                                lastCoverDrawable = null
+                                finalizeCoverTransition()
+                            }
                         }
                     }
                 })
@@ -1011,9 +1086,7 @@ internal class AutoTransitionIntegration(
             coverRegionalAnimator = animator
             animator.start()
             flog("cover: 分区融化过渡启动 dur=${dur}ms")
-            if (!crossfadeInProgress) {
-                scheduleVisualFinalize(dur + 1_500L)
-            }
+            if (!crossfadeInProgress) scheduleVisualFinalize(dur + 400L)
         }.onFailure { flog("cover: triggerDissolve 异常 ${it.message}") }
     }
 
@@ -1045,6 +1118,26 @@ internal class AutoTransitionIntegration(
         else -> Math.sin(progress * Math.PI / 2.0).let { (it * it).toFloat() }
     }
 
+    private fun writeFieldSafe(target: Any?, name: String, value: Any) {
+        if (target == null) return
+        runCatching { target.javaClass.getDeclaredField(name).apply { isAccessible = true }.set(target, value) }
+    }
+
+    private fun readFieldSafe(target: Any?, name: String): Any? {
+        if (target == null) return null
+        return runCatching { target.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(target) }.getOrNull()
+    }
+
+    private fun syncTransitionsDuration(fc: Any, durationUs: Long) {
+        val map = readFieldSafe(fc, "transitionsMap") as? Map<*, *> ?: return
+        for ((k, v) in map) {
+            val keyName = (k as? Enum<*>)?.name ?: continue
+            if (v != null && (keyName == "FADE_OUT" || keyName == "FADE_IN")) {
+                writeFieldSafe(v, "durationUs", durationUs)
+            }
+        }
+    }
+
     private fun setFloatField(target: Any?, name: String, value: Float) {
         if (target == null) return
         runCatching {
@@ -1060,16 +1153,27 @@ internal class AutoTransitionIntegration(
     private fun applyAppleCue(plan: TransitionPlan, current: SongAudioAnalysis?): TransitionPlan {
         val total = lastDurationMs
         if (total <= 0L || current == null) return plan
+        // 自动模式（设置 0）：按尾段响度/安静尾奏/Apple outro 精修 0~30s；
+        // 不适合过渡时返回 duration=0 的跳过计划。
+        val refined = TransitionPlanner.refineAutoDurationWithTail(plan, current, total, defaultDurationSec())
+        if (refined !== plan) return refined
+        if (plan.durationSec <= 0) return plan
+        // QUICK_CUT 是 downbeat 短切，不再用 outro/cue 拉长成 4~9 秒淡化。
+        if (plan.mode == TransitionMode.QUICK_CUT) return plan
         val durationSec = total / 1000f
         val bars = current.barTimesSec ?: current.beatTimesSec ?: return plan
         if (bars.size < 8) return plan
         val loudness = current.loudnessCurve
-        val target = when (plan.mode) {
-            TransitionMode.HARMONIC_BLEND -> 30f to 8f
-            TransitionMode.BASS_SWAP -> 24f to 7f
-            TransitionMode.FILTER_MIX -> 17f to 6f
-            TransitionMode.QUICK_CUT -> 7f to 3f
-        }
+        // 不再用固定秒数目标：以 planner 规划的小节时长为中心，允许
+        // 在上一首最后 2 小节 / 下一首开头 2 小节内选取接歌点。
+        val barSec = current.barTimesSec?.takeIf { it.size >= 3 }?.let { bars ->
+            FloatArray(bars.size - 1) { bars[it + 1] - bars[it] }
+                .filter { it in 0.8f..8f }.sorted()
+                .takeIf { it.isNotEmpty() }?.let { it[it.size / 2] }
+        } ?: (4f * 60f / (plan.targetBpm ?: 120f))
+        val skipWindow = 2f * barSec
+        val targetDuration = plan.durationSec.toFloat()
+        val target = targetDuration to skipWindow
         var avg = 0f; var n = 0
         val from = bars.indexOfFirst { it > durationSec * 0.35f }.let { if (it < 0) 0 else it }
         for (i in from until bars.size) {
@@ -1077,14 +1181,31 @@ internal class AutoTransitionIntegration(
             if (loudness != null) { avg += loudness[idx]; n++ }
         }
         if (n > 0) avg /= n
+        // 结构识别：在最后 65% 内找“响度开始持续下降”的 outro 起点。
+        var detectedOutro: Float? = null
+        if (loudness != null && loudness.size >= 8) {
+            var bestDrop = 0f
+            for (i in from until bars.size) {
+                val cue = bars[i]
+                if (cue >= durationSec - 2f) continue
+                val a = ((cue / durationSec) * loudness.size).toInt().coerceIn(0, loudness.size - 1)
+                val b = (((cue + 4f * barSec) / durationSec) * loudness.size).toInt().coerceIn(0, loudness.size - 1)
+                if (b <= a) continue
+                val before = (a downTo maxOf(0, a - 4)).map { loudness[it] }.average().toFloat()
+                val after = (a until b).map { loudness[it] }.average().toFloat()
+                val drop = before - after
+                if (drop > bestDrop) { bestDrop = drop; detectedOutro = cue }
+            }
+        }
         var best: Float? = null
         var bestScore = -Float.MAX_VALUE
         for (i in from until bars.size) {
             val cue = bars[i]
             if (cue >= durationSec - 2f) continue
             val overlap = durationSec - cue
-            if (overlap < 4f || overlap > 45f) continue
-            // 1) 模式目标时长
+            // 允许比规划时长多/少最多 2 小节，不再有 45s 上限。
+            if (overlap < 4f || overlap < targetDuration - skipWindow || overlap > targetDuration + skipWindow) continue
+            // 1) 模式目标时长（以 2 小节为容差）
             val durationScore = 1f - (kotlin.math.abs(overlap - target.first) / (target.second * 2f)).coerceIn(0f, 1f)
             // 2) 能量下降：切点后的响度相对前面均值越低越好
             val energyScore = if (loudness != null && n > 0) {
@@ -1094,17 +1215,26 @@ internal class AutoTransitionIntegration(
             // 3) 小节/节拍对齐 + 后面留出完整乐句
             val phrase = (60000f * 16f / (plan.targetBpm ?: 120f)) / 1000f
             val phraseScore = if (overlap > phrase * 1.5f) 1f else 0.5f
-            // 4) 调性/BPM 兼容：兼容性高允许更长
+            // 4) 结构边界：优先 4/8 小节乐句边界，以及 Apple outro fade 起点
+            val phraseBoundary = if (i % 4 == 0) 1f else 0.45f
+            val outroFade = current.outroFadeStartMs?.takeIf { it > 0f }?.div(1000f)
+            val outroTarget = detectedOutro ?: outroFade
+            val outroScore = if (outroTarget != null) {
+                (1f - kotlin.math.abs(cue - outroTarget) / (4f * barSec)).coerceIn(0f, 1f)
+            } else 0.5f
+            val sectionScore = maxOf(phraseBoundary, outroScore)
+            // 5) 调性/BPM 兼容：兼容性高允许更长
             val mixScore = plan.mixability
-            val score = durationScore * 0.35f + energyScore * 0.30f + phraseScore * 0.15f + mixScore * 0.20f
+            val score = durationScore * 0.30f + energyScore * 0.25f + sectionScore * 0.20f +
+                phraseScore * 0.10f + mixScore * 0.15f
             if (score > bestScore) { bestScore = score; best = cue }
         }
         val cue = best ?: return plan
-        val overlap = (durationSec - cue).toInt().coerceIn(4, 40)
+        val overlap = (durationSec - cue).toInt().coerceIn(4, 180)
         val signature = "${plan.mode}|${cue.toInt()}|${overlap}"
         if (signature != lastCueLog) {
             lastCueLog = signature
-            flog("cue: bars=${bars.size} mode=${plan.mode} chosen=${"%.1f".format(cue)}s/${"%.1f".format(durationSec)}s overlap=${overlap}s score=${"%.2f".format(bestScore)} energyAvg=${"%.1f".format(avg)} (原 ${plan.durationSec}s)")
+            flog("cue: bars=${bars.size} mode=${plan.mode} chosen=${"%.1f".format(cue)}s/${"%.1f".format(durationSec)}s overlap=${overlap}s score=${"%.2f".format(bestScore)} energyAvg=${"%.1f".format(avg)} outro=${"%.1f".format(detectedOutro ?: -1f)}s (原 ${plan.durationSec}s)")
         }
         return plan.copy(durationSec = overlap,
             reason = plan.reason + "，多因子接歌点=${"%.1f".format(cue)}s")
@@ -1167,7 +1297,8 @@ internal class AutoTransitionIntegration(
                 "curve=${plan?.curve} eqDepth=${plan?.eqDepthDb}dB inLevel=${fadeFloat("fadeInLevel")} outLevel=${fadeFloat("fadeOutLevel")} eq=[$eq]"
         )
         transitionCurve = plan?.curve ?: FadeCurve.GENTLE
-        transitionDurationMs = ((plan?.durationSec ?: 0) * 1000L).coerceAtLeast(4000L)
+        val quick = plan?.mode == TransitionMode.QUICK_CUT
+        transitionDurationMs = ((plan?.durationSec ?: 0) * 1000L).coerceAtLeast(if (quick) 700L else 4000L)
         // 真实增益控制：宿主只可靠地 hook 到 fadeIn；fadeOut 用同一个进度强制写，
         // 每 40ms 写一次 fadeInLevel/fadeOutLevel，保证两路是互补曲线。
         val gain = object : Runnable {
@@ -1244,10 +1375,11 @@ internal class AutoTransitionIntegration(
             if (!wasActive) return@runCatching
             flog("cover: finalizeCoverTransition（收尾）")
             crossfadeInProgress = false
+            lastTransitionEndMs = android.os.SystemClock.elapsedRealtime()
             waitingForCover = false
             AutoTransitionProgressBar.setTransitionActive(false)
             AutoMixEqualizer.stop()
-            if (speedMatch()) restoreSpeed()
+            // 实时变速已禁用，无需恢复全局/渲染器速度。
             activePlan = null
             // 清理所有定时任务
             coverHoldRunnable?.let { coverHoldHandler.removeCallbacks(it) }

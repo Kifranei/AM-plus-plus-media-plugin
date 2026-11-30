@@ -41,12 +41,22 @@ internal class MediaSettingsText private constructor(private val chinese: Boolea
     val saved get() = text("已保存，重开 Apple Music 后生效", "Saved. Reopen Apple Music to apply.")
     val saveFailed get() = text("保存失败，点击保存设置重试", "Could not save. Tap Save settings to retry.")
     val features get() = text("功能", "Features")
+    val lyricsAndMedia get() = text("歌词功能", "Lyrics")
+    val playbackAppearance get() = text("播放页与外观", "Player screen & appearance")
+    val shareAndDownload get() = text("分享与下载", "Sharing & downloads")
     val currentRun get() = text("本次运行", "Current session")
     val autoTransition get() = text("自动过渡（AI DJ）", "Auto-Transition (AI DJ)")
     val autoTransitionDescription get() = text("按歌曲调性/BPM/小节/能量自动选择接歌点与过渡方式；变速只作用于 incoming renderer。开启自动过渡需关闭 Apple Music 交叉渐入渐出功能，否则无法生效。",
         "Intelligent crossfade with tempo/key matching and beat-matched speed adjustment. Experimental; requires Apple Music 7.0.0-beta. Turn off Apple Music's Crossfade setting, or Auto-Transition will not take effect.")
-    val autoTransitionDuration get() = text("默认淡化时长（秒）", "Default crossfade duration (seconds)")
+    val autoTransitionDuration get() = text("淡化时长", "Transition duration")
+    val autoTransitionDurationDescription get() = text("自动模式会根据尾奏响度在 0～30 秒间选择；不适合过渡时自动跳过。", "Auto mode picks 0–30 s from the outro loudness and skips unsuitable transitions.")
+    fun autoTransitionDurationLabel(seconds: Int): String = if (seconds <= 0) {
+        text("自动（0～30 秒）", "Auto (0–30 s)")
+    } else {
+        text("${seconds} 秒", "${seconds} s")
+    }
     val autoTransitionSpeedMatch get() = text("变速匹配（Beat Match）", "Speed match (Beat Match)")
+    val autoTransitionSpeedMatchDescription get() = text("实时时间拉伸，部分设备可能有杂音；默认关闭。", "Real-time time-stretch; may add artifacts on some devices. Off by default.")
     val autoTransitionAnimate get() = text("切歌封面过渡动画", "Cover transition animation")
     val systemLyricDelivery get() = text("系统歌词投递", "System lyric delivery")
     val meizuTicker get() = text("状态栏歌词（魅族 Ticker）", "Status-bar lyrics (Meizu Ticker)")

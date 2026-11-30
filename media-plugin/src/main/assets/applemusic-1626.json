@@ -114,7 +114,7 @@
         "static": false
       },
       "song-sharing-create-view": {
-        "owner": "com.apple.android.music.common.actionsheet.T",
+        "owner": "com.apple.android.music.common.actionsheet.U",
         "name": "onCreateView",
         "parameters": [
           "android.view.LayoutInflater",
