@@ -24,9 +24,14 @@ internal object TransitionPlanner {
     /** 调性兼容性阈值：低于此值退化为简单交叉淡化（不做变速、短时长、线性曲线）。 */
     private const val DEGRADE_THRESHOLD = 0.35f
 
-    /** 过渡时长范围（秒）：用户要求上限 40s。 */
+    /** 过渡时长下限（秒）。上限不再按 40s 截断，而是按小节数计算。 */
     private const val MIN_DURATION = 4
-    private const val MAX_DURATION = 40
+    /** 仅作为引擎/内存安全兜底，正常不会碰到。 */
+    private const val SAFETY_MAX_DURATION = 180
+    /** 自动模式 0~30 秒；0 = 这一首跳过过渡。 */
+    private const val MAX_AUTO_DURATION = 30
+    /** 允许跳过上一首尾部/下一首头部的最大小节数。 */
+    private const val MAX_SKIP_BARS = 2
 
     /** Camelot Wheel：音乐调性 → 编号+大小调。常见调性映射，未覆盖的返回 null。 */
     private val CAMELOT = mapOf(
@@ -38,9 +43,19 @@ internal object TransitionPlanner {
         "F minor" to "4A", "C minor" to "5A", "G minor" to "6A", "D minor" to "7A",
     )
 
+    /** 把 BPM 归一到 80~160，消除宿主/本地算法的半拍/双拍八度误判。 */
+    private fun normalizeBpm(bpm: Float?): Float? {
+        var b = bpm?.takeIf { it > 0f } ?: return null
+        while (b < 80f) b *= 2f
+        while (b > 160f) b /= 2f
+        return b
+    }
+
     fun plan(current: SongAudioAnalysis?, next: SongAudioAnalysis?, defaultDurationSec: Int): TransitionPlan {
+        val autoDuration = defaultDurationSec <= 0
+        val requestedDuration = defaultDurationSec.coerceIn(2, 60)
         if (current == null || !current.usable) {
-            return TransitionPlan(enabled = false, durationSec = defaultDurationSec, speedRatio = 1f,
+            return TransitionPlan(enabled = autoDuration, durationSec = if (autoDuration) 6 else requestedDuration, speedRatio = 1f,
                 curve = FadeCurve.LINEAR, reason = "音频分析数据不足，退化为普通交叉淡化")
         }
         val eC = (current.energy ?: 0.5f).coerceIn(0f, 1f)
@@ -64,8 +79,11 @@ internal object TransitionPlanner {
                 TransitionMode.FILTER_MIX -> 12
                 TransitionMode.QUICK_CUT -> 8
             }
-            val phrases = (baseSec * 1000f / phraseMs).roundToInt().coerceAtLeast(1)
-            val duration = (phrases * phraseMs / 1000f).roundToInt().coerceIn(MIN_DURATION, MAX_DURATION)
+            val bars = maxOf(1, (baseSec * 1000f / (phraseMs / 4f)).roundToInt())
+            val phrases = maxOf(1, (bars / 4f).roundToInt())
+            val computed = (bars * (phraseMs / 4f) / 1000f).roundToInt()
+                .coerceIn(MIN_DURATION, SAFETY_MAX_DURATION)
+            val duration = if (autoDuration) computed.coerceIn(2, MAX_AUTO_DURATION) else requestedDuration
             val introSkip = (duration * 0.22f).coerceIn(3f, 6f)
             val eqDepth = when (mode) {
                 TransitionMode.HARMONIC_BLEND -> 4f
@@ -96,40 +114,86 @@ internal object TransitionPlanner {
         val keyCompat = keyCompatibilityFromScore(keyScore)
         val eN = (next.energy ?: 0.5f).coerceIn(0f, 1f)
         val dN = (next.danceability ?: 0.3f).coerceIn(0f, 1f)
-        val hasBothBpm = current.hasBpm && next.hasBpm
-        val ratio = if (hasBothBpm) (next.bpm!! / current.bpm!!) else 1f
+        val curBpm = normalizeBpm(current.bpm)
+        val nxtBpm = normalizeBpm(next.bpm)
+        val hasBothBpm = curBpm != null && nxtBpm != null
+        val ratio = if (hasBothBpm) (nxtBpm!! / curBpm!!) else 1f
+        val tempoDelta = if (hasBothBpm && ratio > 0f) abs(ratio - 1f) else 0f
+        // 半拍/双拍关系（83↔166、90↔180）不需要 time-stretch，按共同拍网格处理即可。
+        val doubleTime = hasBothBpm && (abs(ratio - 2f) <= 0.06f || abs(ratio - 0.5f) <= 0.04f)
+        val effectiveTempoDelta = if (doubleTime) 0f else tempoDelta
+        // 元数据 BPM 常八度错；优先用真实小节线间隔算相对速度。
+        val barTempoDelta = run {
+            val cb = current.barTimesSec?.takeIf { it.size >= 3 }?.let { bars ->
+                FloatArray(bars.size - 1) { bars[it + 1] - bars[it] }.filter { it in 0.8f..8f }.sorted()
+                    .takeIf { it.isNotEmpty() }?.let { it[it.size / 2] }
+            }
+            val nb = next.barTimesSec?.takeIf { it.size >= 3 }?.let { bars ->
+                FloatArray(bars.size - 1) { bars[it + 1] - bars[it] }.filter { it in 0.8f..8f }.sorted()
+                    .takeIf { it.isNotEmpty() }?.let { it[it.size / 2] }
+            }
+            if (cb != null && nb != null && cb > 0f) abs(nb / cb - 1f) else null
+        }
+        val timingDelta = barTempoDelta ?: effectiveTempoDelta
         val bpmScore = if (hasBothBpm && ratio > 0f) {
             (1f - abs(kotlin.math.ln(ratio)) / 0.18f).coerceIn(0f, 1f)
         } else 0.4f
+        // 中频占比粗估主唱能量；两首都高时避免长叠唱。
+        val curVocal = current.vocalBandRatio ?: 0f
+        val nxtVocal = next.vocalBandRatio ?: 0f
+        val vocalConflict = curVocal > 0.45f && nxtVocal > 0.45f
         val energyScore = (1f - abs(eC - eN)).coerceIn(0f, 1f)
         val danceScore = ((dC + dN) / 2f).coerceIn(0f, 1f)
         val mixability = (0.40f * keyScore + 0.30f * bpmScore + 0.20f * energyScore + 0.10f * danceScore)
             .coerceIn(0f, 1f)
 
         val mode = when {
+            // 只有“明显混不起来 + 真实小节速度差很大”才短切；BPM 元数据错误不背锅。
+            mixability < 0.32f && timingDelta > 0.12f -> TransitionMode.QUICK_CUT
             mixability >= 0.72f && eC > 0.35f -> TransitionMode.HARMONIC_BLEND
             mixability >= 0.52f && (eC > 0.45f || eN > 0.45f) -> TransitionMode.BASS_SWAP
             mixability >= 0.32f -> TransitionMode.FILTER_MIX
             else -> TransitionMode.QUICK_CUT
         }
-        val targetBpm = if (hasBothBpm) (current.bpm!! + next.bpm!!) / 2f else (current.bpm ?: 120f)
+        val targetBpm = if (hasBothBpm) (curBpm!! + nxtBpm!!) / 2f else (curBpm ?: 120f)
         val phraseMs = 16f * 60000f / targetBpm.coerceIn(60f, 200f)
-        val baseSec = when (mode) {
-            TransitionMode.HARMONIC_BLEND -> 24 + (mixability - 0.72f) * 30f
-            TransitionMode.BASS_SWAP -> 18 + (mixability - 0.52f) * 30f
-            TransitionMode.FILTER_MIX -> 10 + (mixability - 0.32f) * 25f
-            TransitionMode.QUICK_CUT -> 5 + mixability * 10f
+        // 时长按“整小节”算：兼容性越高，过渡覆盖的小节越多。
+        // 不再使用 40s 上限；一首歌的过渡可以从它最后几个小节一路铺到下一首开头。
+        val barMs = phraseMs / 4f
+        // 过渡主体固定为 8~16 小节；2 小节只作为接点容差（在 applyAppleCue 里）。
+        val targetBars = when (mode) {
+            // 实测 AutoMix 音频：过渡主体约 5~7 小节；这里取 6~12 小节，
+            // 兼容度高时偏长，避免之前“4~9 秒一眨眼就过去”。
+            TransitionMode.HARMONIC_BLEND -> (8 + ((mixability - 0.72f) * 20f).roundToInt()).coerceIn(8, 12)
+            TransitionMode.BASS_SWAP -> (6 + ((mixability - 0.52f) * 20f).roundToInt()).coerceIn(6, 10)
+            TransitionMode.FILTER_MIX -> (4 + ((mixability - 0.32f) * 16f).roundToInt()).coerceIn(4, 8)
+            // 不兼容组合保持短切，不要硬拉成 8 小节。
+            TransitionMode.QUICK_CUT -> (2 + (mixability * 3f).roundToInt()).coerceIn(2, 4)
         }
-        val phrases = (baseSec * 1000f / phraseMs).roundToInt().coerceAtLeast(1)
-        var duration = (phrases * phraseMs / 1000f).roundToInt().coerceIn(MIN_DURATION, MAX_DURATION)
-        // 结尾静音：静音段不需要长淡化
+        // BPM 差越大，可安全重叠的小节越少（没有实时对拍）。
+        val tempoCapBars = when {
+            !hasBothBpm -> 16
+            timingDelta <= 0.025f -> 16
+            timingDelta <= 0.05f -> 12
+            timingDelta <= 0.10f -> 10
+            else -> 8
+        }
+        val vocalCapBars = if (vocalConflict) 8 else 12
+        val safeTargetBars = minOf(targetBars, tempoCapBars, vocalCapBars)
+        val phrases = (safeTargetBars / 4f).roundToInt().coerceAtLeast(1)
+        val minDuration = MIN_DURATION
+        var duration = (safeTargetBars * barMs / 1000f).roundToInt()
+            .coerceIn(minDuration, SAFETY_MAX_DURATION)
+        if (mode == TransitionMode.QUICK_CUT) duration = (barMs / 1000f).roundToInt().coerceAtLeast(2)
+        // 结尾静音：静音段不需要长淡化，但仍至少保留 2 小节
         val endSilence = current.endSilenceSec
-        if (endSilence > 2f) duration = maxOf(MIN_DURATION, duration - endSilence.toInt())
+        if (endSilence > 2f) duration = maxOf((2 * barMs / 1000f).roundToInt(), duration - endSilence.toInt())
 
         val lowEnergy = eC < 0.3f || eN < 0.3f
-        val needsSpeedMatch = hasBothBpm && !lowEnergy && abs(ratio - 1f) > 0.04f &&
-            ratio in 0.9f..1.1f && mixability > 0.45f
-        val speedRatio = if (needsSpeedMatch) ratio else 1f
+        // 不做实时变速（会引入 Sonic time-stretch 杂音）。BPM 差距通过
+        // “缩短/加长小节窗口 + 不兼容时短切”来消化。
+        val needsSpeedMatch = false
+        val speedRatio = 1f
 
         val curve = when (mode) {
             TransitionMode.HARMONIC_BLEND -> FadeCurve.GENTLE
@@ -138,9 +202,9 @@ internal object TransitionPlanner {
             TransitionMode.QUICK_CUT -> FadeCurve.LINEAR
         }
         val eqDepth = when (mode) {
-            TransitionMode.HARMONIC_BLEND -> 4f
-            TransitionMode.BASS_SWAP -> 9f
-            TransitionMode.FILTER_MIX -> 12f
+            TransitionMode.HARMONIC_BLEND -> 3f
+            TransitionMode.BASS_SWAP -> 6f
+            TransitionMode.FILTER_MIX -> 6f
             TransitionMode.QUICK_CUT -> 0f
         }
         val analyzedSkip = maxOf(next.startSilenceSec, next.introEndSec)
@@ -157,14 +221,10 @@ internal object TransitionPlanner {
             "apple-fadeIn" -> appleIntroSec
             "bar" -> barEntry
             "silence/intro" -> analyzedSkip
-            else -> when (mode) {
-                TransitionMode.HARMONIC_BLEND -> 4f
-                TransitionMode.BASS_SWAP -> 6f
-                TransitionMode.FILTER_MIX -> 8f
-                TransitionMode.QUICK_CUT -> 3f
-            }
+            // 没有任何静音/intro/fade/小节证据时不要主动切掉下一首开头。
+            else -> 0f
         }
-        val introSkipClamped = introSkip.coerceIn(1f, minOf(15f, duration * 0.55f))
+        val introSkipClamped = introSkip.coerceIn(0f, minOf(MAX_SKIP_BARS * barSecFrom(next), duration * 0.55f))
         val entryLog = "${next.barTimesSec?.size ?: 0}|${mode.name}|${introSkipClamped}|$entrySource"
         if (entryLog != lastEntryLog) {
             lastEntryLog = entryLog
@@ -180,20 +240,21 @@ internal object TransitionPlanner {
         val outgoingDuck = if (eC > 0.62f && eN < 0.50f && energyDrop > 0.22f) 1.8f else 1f
         val bpmNote = when {
             !hasBothBpm -> "BPM数据不全"
-            needsSpeedMatch -> "变速匹配 %.2f".format(ratio)
-            lowEnergy -> "低能量跳过变速"
-            else -> "无需变速"
+            effectiveTempoDelta <= 0.025f -> "BPM接近，小节对齐"
+            effectiveTempoDelta <= 0.06f -> "BPM差%.1f%%，收窄过渡".format(tempoDelta * 100f)
+            else -> "BPM差%.1f%%，短切".format(tempoDelta * 100f)
         }
+        val finalDuration = if (autoDuration) duration.coerceIn(0, MAX_AUTO_DURATION) else requestedDuration
         return TransitionPlan(
-            enabled = true, durationSec = duration, speedRatio = speedRatio,
+            enabled = true, durationSec = finalDuration, speedRatio = speedRatio,
             needsSpeedMatch = needsSpeedMatch, curve = curve, keyCompatibility = keyCompat,
             currentBpm = current.bpm, nextBpm = next.bpm, phraseCount = phrases, phraseMs = phraseMs,
             keyCompatScore = keyScore, mode = mode, mixability = mixability, targetBpm = targetBpm,
             eqDepthDb = eqDepth, introSkipSec = introSkipClamped, mixEntryBeatSec = mixEntryBeat,
             reason = "组合 ${mode.name}，mixability=${"%.2f".format(mixability)} " +
                 "(key=${"%.2f".format(keyScore)} bpm=${"%.2f".format(bpmScore)} energy=${"%.2f".format(energyScore)})，" +
-                "BPM ${current.bpm?.roundToInt() ?: "?"}→${next.bpm?.roundToInt() ?: "?"}($bpmNote)，" +
-                "→ ${duration}s/${phrases}乐句@${"%.1f".format(phraseMs / 1000f)}s，EQ ${eqDepth}dB，" +
+                "BPM ${current.bpm?.roundToInt() ?: "?"}→${next.bpm?.roundToInt() ?: "?"}(归一 ${curBpm?.roundToInt() ?: "?"}→${nxtBpm?.roundToInt() ?: "?"}，$bpmNote)，" +
+                "→ ${duration}s/${phrases}乐句@${"%.1f".format(phraseMs / 1000f)}s，vocal=$vocalConflict，EQ ${eqDepth}dB，" +
                 "跳前奏${"%.1f".format(introSkipClamped)}s，曲线${curve.name}，outDuck=${"%.1f".format(outgoingDuck)}",
             outroFadeStartMs = current.outroFadeStartMs,
             introFadeStartMs = next.introFadeStartMs,
@@ -201,6 +262,99 @@ internal object TransitionPlanner {
         )
     }
 
+
+    /**
+     * 自动模式（0~30 秒）：按曲目尾段响度/安静尾奏/Apple outro 精修时长。
+     * - 结尾响度持续、没有安静尾奏：低契合度直接跳过，高契合度压到 2 秒；
+     * - Apple 尾奏极短：低契合度跳过；
+     * - 否则按模式下目标秒数 + 0.7×安静尾奏，在小节线上选 1~30 秒接点。
+     */
+    fun refineAutoDurationWithTail(
+        plan: TransitionPlan,
+        current: SongAudioAnalysis?,
+        totalDurationMs: Long,
+        requestedDurationSec: Int,
+    ): TransitionPlan {
+        if (requestedDurationSec > 0 || plan.durationSec <= 0) return plan
+        if (totalDurationMs <= 0L || current == null) return plan
+        val durationSec = totalDurationMs / 1000f
+        if (durationSec <= 2f) return plan
+        val loudness = current.loudnessCurve
+        var avg = 0f; var n = 0
+        var quietTailSec = current.endSilenceSec.coerceAtLeast(0f)
+        var finalTailDeltaDb: Float? = null
+        if (loudness != null && loudness.size >= 8) {
+            val startIdx = (loudness.size * 0.35f).toInt().coerceIn(0, loudness.size - 2)
+            val endIdx = (loudness.size * 0.95f).toInt().coerceIn(startIdx + 1, loudness.size)
+            for (i in startIdx until endIdx) { avg += loudness[i]; n++ }
+            if (n > 0) {
+                avg /= n
+                val secPerSample = durationSec / loudness.size.toFloat()
+                val quietThreshold = minOf(avg - 14f, -30f)
+                var tailCount = 0
+                for (k in loudness.indices.reversed()) { if (loudness[k] < quietThreshold) tailCount++ else break }
+                quietTailSec = (tailCount * secPerSample).coerceIn(0f, 12f)
+                val finalSamples = kotlin.math.ceil((2.5f / secPerSample).toDouble()).toInt().coerceIn(1, loudness.size)
+                var finalSum = 0f
+                for (k in (loudness.size - finalSamples) until loudness.size) finalSum += loudness[k]
+                finalTailDeltaDb = (finalSum / finalSamples.toFloat()) - avg
+            }
+        }
+        val appleOutroTailSec = current.outroFadeStartMs?.let { durationSec - it / 1000f }?.takeIf { it >= 0f }
+        val maxOverlap = when {
+            quietTailSec < 0.6f && finalTailDeltaDb != null && finalTailDeltaDb > -4.5f -> {
+                if (plan.mixability < 0.55f) return plan.copy(enabled = false, durationSec = 0, introSkipSec = 0f,
+                    reason = plan.reason + "，尾段人声/响度持续至结尾自动跳过")
+                2
+            }
+            appleOutroTailSec != null && appleOutroTailSec < 1.2f && plan.mixability < 0.50f ->
+                return plan.copy(enabled = false, durationSec = 0, introSkipSec = 0f,
+                    reason = plan.reason + "，尾段极短自动跳过")
+            plan.mixability < 0.40f -> 4
+            else -> MAX_AUTO_DURATION
+        }
+        val bars = current.barTimesSec ?: current.beatTimesSec
+        if (bars == null || bars.size < 8) {
+            val capped = plan.durationSec.coerceIn(0, maxOverlap)
+            if (capped <= 0) return plan.copy(enabled = false, durationSec = 0, introSkipSec = 0f,
+                reason = plan.reason + "，尾段压缩后自动跳过")
+            val nextSkip = if (capped <= 1) 0f else plan.introSkipSec.coerceAtMost(capped * 0.55f)
+            return plan.copy(durationSec = capped, introSkipSec = nextSkip,
+                reason = plan.reason + "，尾段压缩至${capped}s")
+        }
+        val target = when (plan.mode) {
+            TransitionMode.HARMONIC_BLEND -> 12f to 4f
+            TransitionMode.BASS_SWAP -> 10f to 3f
+            TransitionMode.FILTER_MIX -> 7f to 3f
+            TransitionMode.QUICK_CUT -> minOf(5f, plan.durationSec.toFloat()) to 2f
+        }
+        val baseDesired = if (plan.durationSec < 4) plan.durationSec.toFloat() else target.first + quietTailSec * 0.7f
+        val desiredOverlap = baseDesired.coerceIn(1f, maxOverlap.toFloat())
+        val from = bars.indexOfFirst { it > durationSec * 0.35f }.let { if (it < 0) 0 else it }
+        var bestCue: Float? = null; var bestScore = -Float.MAX_VALUE
+        for (i in from until bars.size) {
+            val cue = bars[i]
+            if (cue >= durationSec - 0.8f) continue
+            val overlap = durationSec - cue
+            if (overlap < 1f || overlap > maxOverlap.toFloat()) continue
+            val durationScore = 1f - (abs(overlap - desiredOverlap) / (target.second * 2f)).coerceIn(0f, 1f)
+            val energyScore = if (loudness != null && n > 0) {
+                val idx = ((cue / durationSec) * loudness.size).toInt().coerceIn(0, loudness.size - 1)
+                ((avg - loudness[idx]) / (abs(avg) + 1f)).coerceIn(0f, 1f)
+            } else 0.4f
+            val phrase = (60000f * 8f / (plan.targetBpm ?: 120f)) / 1000f
+            val phraseScore = if (overlap >= phrase * 0.8f) 1f else 0.6f
+            val score = durationScore * 0.45f + energyScore * 0.25f + phraseScore * 0.15f + plan.mixability * 0.15f
+            if (score > bestScore) { bestScore = score; bestCue = cue }
+        }
+        val overlap = if (bestCue != null) (durationSec - bestCue).roundToInt().coerceIn(1, maxOverlap)
+            else plan.durationSec.coerceIn(0, maxOverlap)
+        if (overlap <= 0) return plan.copy(enabled = false, durationSec = 0, introSkipSec = 0f,
+            reason = plan.reason + "，无合适重叠区间自动跳过")
+        val nextSkip = if (overlap <= 1) 0f else plan.introSkipSec.coerceAtMost(overlap * 0.55f)
+        val suffix = if (bestCue != null) "，接歌点=${"%.1f".format(bestCue)}s" else "，尾段缩短至${overlap}s"
+        return plan.copy(durationSec = overlap, introSkipSec = nextSkip, reason = plan.reason + suffix)
+    }
     /**
      * Camelot 轮调性兼容性连续评分（0~1）。
      * 规则（参考 PyCamelot）：
@@ -218,19 +372,34 @@ internal object TransitionPlanner {
         TransitionMode.QUICK_CUT -> 4f
     }
 
-    /** 从下一首的小节线里选一个靠近目标秒数的强小节，作为 incoming entry。 */
+    /**
+     * 下一首的进入点只能落在它的小节线上，并且最多跳过前 2 小节。
+     * 这样 incoming 一定从整小节开始，不会落在半拍/半小节。
+     */
     private fun chooseBarEntry(song: SongAudioAnalysis, mode: TransitionMode): Float {
         val bars = song.barTimesSec ?: return 0f
-        if (bars.size < 4) return 0f
-        val target = entryTarget(mode)
-        var best = -1f
-        var bestDiff = Float.MAX_VALUE
-        for (b in bars) {
-            if (b < 1.5f) continue
-            val diff = abs(b - target)
-            if (diff < bestDiff) { bestDiff = diff; best = b }
+        if (bars.size < 2) return 0f
+        val barSec = barSecFrom(song)
+        val maxEntry = (MAX_SKIP_BARS * barSec).coerceAtLeast(barSec)
+        val candidates = bars.filter { it in 0f..maxEntry }
+        if (candidates.isEmpty()) return 0f
+        // 默认不跳；只有首段明显是静音/前奏时才取窗口里最靠后的小节线。
+        val intro = maxOf(song.startSilenceSec, song.introEndSec,
+            (song.introFadeStartMs ?: 0f) / 1000f)
+        if (intro <= 0.5f) return 0f
+        return candidates.minByOrNull { abs(it - intro) } ?: 0f
+    }
+
+    /** 从实际小节线间隔或 BPM 估算一小节秒数（4/4 拍）。 */
+    private fun barSecFrom(song: SongAudioAnalysis): Float {
+        val bars = song.barTimesSec
+        if (bars != null && bars.size >= 3) {
+            val intervals = FloatArray(bars.size - 1) { bars[it + 1] - bars[it] }
+                .filter { it in 0.8f..8f }
+            if (intervals.size >= 2) return intervals.sorted()[intervals.size / 2]
         }
-        return best.coerceIn(0f, 15f)
+        val bpm = (song.bpm ?: 120f).coerceIn(60f, 200f)
+        return 4f * 60f / bpm
     }
 
     fun camelotCompatibilityScore(keyA: String?, keyB: String?): Float {
@@ -281,7 +450,7 @@ internal object TransitionPlanner {
         val bpmPenalty = minOf(1.0f, bpmDiff / 30f)
         val factor = compat * (1.0f - 0.5f * bpmPenalty)
         val duration = base * (0.5f + factor)
-        return duration.roundToInt().coerceIn(MIN_DURATION, MAX_DURATION)
+        return duration.roundToInt().coerceIn(MIN_DURATION, SAFETY_MAX_DURATION)
     }
 
     /**

@@ -28,7 +28,7 @@ internal class RegionalDissolveDrawable(
         }
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val feather = 0.10f
+    private val feather = 0.16f
 
     override fun draw(canvas: Canvas) {
         val b = bounds

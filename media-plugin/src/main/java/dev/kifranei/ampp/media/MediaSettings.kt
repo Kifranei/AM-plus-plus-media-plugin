@@ -28,7 +28,7 @@ internal data class MediaSettings(
     val contentDownloads: Boolean = false,
     val popupGlassStyle: PopupGlassStyle = PopupGlassStyle.default,
     val autoTransition: Boolean = false,
-    val autoTransitionDuration: Int = 12,
+    val autoTransitionDuration: Int = 0,
     // 变速匹配（Beat Match）默认关闭：setPlaybackParameters 是对整个 ExoPlayer 生效的，
     // crossfade 期间当前歌也被变速，切换瞬间 AudioTrack 重建会导致"音乐被切断+纯杂音"（用户实测）。
     val autoTransitionSpeedMatch: Boolean = false,
@@ -74,7 +74,7 @@ internal data class MediaSettings(
                 json.opt("content_downloads") as? Boolean ?: false,
                 PopupGlassStyle.fromKey(json.opt("popup_glass_style") as? String),
                 json.opt("auto_transition") as? Boolean ?: false,
-                (json.opt("auto_transition_duration") as? Int ?: 12).coerceIn(2, 20),
+                (json.opt("auto_transition_duration") as? Int ?: 0).coerceIn(0, 30),
                 json.opt("auto_transition_speed_match") as? Boolean ?: false,
                 json.opt("auto_transition_animate") as? Boolean ?: true,
                 json.opt("meizu_ticker") as? Boolean ?: false,

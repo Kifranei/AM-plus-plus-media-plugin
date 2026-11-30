@@ -124,6 +124,29 @@ internal object AudioFeatureExtractor {
         val danceability = if (flatnessCount > 0) flatnessSum / flatnessCount else 0.5f
 
         // 首尾静音检测：基于帧能量，低于 -45dB 的连续段
+        // 人声/中频能量占比（300~3000Hz），作为 vocal conflict 的粗估。
+        var vocalMag = 0f
+        var totalMag = 0f
+        for (f in 0 until numFrames) {
+            val offset = f * HOP_SIZE
+            val re2 = FloatArray(FRAME_SIZE)
+            val im2 = FloatArray(FRAME_SIZE)
+            for (i in 0 until FRAME_SIZE) {
+                val idx = offset + i
+                val sample = if (idx < mono.size) mono[idx] / 32768f else 0f
+                val w = 0.5f * (1f - cos(2f * PI.toFloat() * i / FRAME_SIZE))
+                re2[i] = sample * w
+            }
+            fft(re2, im2)
+            for (i in 1 until FRAME_SIZE / 2) {
+                val mag = sqrt(re2[i] * re2[i] + im2[i] * im2[i])
+                val hz = i.toFloat() * sampleRate / FRAME_SIZE
+                totalMag += mag
+                if (hz in 300f..3000f) vocalMag += mag
+            }
+        }
+        val vocalBandRatio = if (totalMag > 0f) vocalMag / totalMag else null
+
         val frameDuration = HOP_SIZE.toFloat() / sampleRate
         val silenceThreshold = computeSilenceThreshold(energies)
         val (startSilenceFrames, endSilenceFrames) = detectSilence(energies, silenceThreshold)
@@ -143,6 +166,7 @@ internal object AudioFeatureExtractor {
             startSilenceSec = startSilenceSec,
             endSilenceSec = endSilenceSec,
             introEndSec = introEndSec,
+            vocalBandRatio = vocalBandRatio,
         )
     }
 

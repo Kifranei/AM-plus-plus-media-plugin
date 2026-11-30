@@ -48,21 +48,23 @@ internal object AutoMixEqualizer {
                     for (i in bands.indices) {
                         val center = if (i < centers.size) centers[i] else 0
                         val factor = when (mode) {
+                            // 只让低频让位，尽量保留中频/人声和高频细节；
+                            // 之前的全频段大幅衰减会把音乐压闷，听起来很“糊”。
                             "BASS_SWAP" -> when {
-                                center < 250_000 -> 1.0f
-                                center < 2_000_000 -> 0.25f
-                                else -> -0.15f
+                                center < 250_000 -> 0.80f
+                                center < 2_000_000 -> 0.05f
+                                else -> 0.0f
                             }
                             "HARMONIC_BLEND" -> when {
-                                center < 250_000 -> 0.5f
-                                center < 2_000_000 -> 0.10f
-                                else -> -0.10f
+                                center < 250_000 -> 0.35f
+                                center < 2_000_000 -> 0.0f
+                                else -> 0.0f
                             }
                             "QUICK_CUT" -> 0f
                             else -> when { // FILTER_MIX
-                                center < 250_000 -> 1.0f
-                                center < 2_000_000 -> 0.30f
-                                else -> 0.35f
+                                center < 250_000 -> 0.55f
+                                center < 2_000_000 -> 0.08f
+                                else -> 0.10f
                             }
                         }
                         val target = (originals[i].toInt() - (depthDb * 100f * factor * envelope).toInt()).toShort()

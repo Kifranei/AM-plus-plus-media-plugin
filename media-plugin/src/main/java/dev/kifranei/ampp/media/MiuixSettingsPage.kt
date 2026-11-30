@@ -58,6 +58,9 @@ internal fun MiuixSettingsPage(
     val styles = PopupGlassStyle.values()
     val styleLabels = listOf(text.popupStyleBottomBar, text.popupStyleMoreMenu, text.popupStyleNoFrost)
     val currentStyleIndex = styles.indexOf(state.popupGlassStyle).coerceAtLeast(0)
+    val durations = listOf(0, 4, 6, 8, 12, 20, 30)
+    val durationLabels = durations.map { text.autoTransitionDurationLabel(it) }
+    val currentDurationIndex = durations.indexOfFirst { it == state.autoTransitionDuration }.let { if (it < 0) 0 else it }
 
     val listState = rememberLazyListState()
     LaunchedEffect(listState) {
@@ -84,8 +87,8 @@ internal fun MiuixSettingsPage(
                 contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                item("features") {
-                    SmallTitle(text = text.features)
+                item("lyrics") {
+                    SmallTitle(text = text.lyricsAndMedia)
                     Card(modifier = Modifier.fillMaxWidth()) {
                         SwitchPreference(
                             checked = state.lyricon,
@@ -131,6 +134,12 @@ internal fun MiuixSettingsPage(
                             title = text.lyricGetter,
                             summary = text.lyricGetterDescription,
                         )
+                    }
+                }
+
+                item("playback") {
+                    SmallTitle(text = text.playbackAppearance)
+                    Card(modifier = Modifier.fillMaxWidth()) {
                         SwitchPreference(
                             checked = state.iosControls,
                             onCheckedChange = {
@@ -141,15 +150,6 @@ internal fun MiuixSettingsPage(
                             summary = text.iosControlsDescription,
                         )
                         SwitchPreference(
-                            checked = state.sharing,
-                            onCheckedChange = {
-                                state = state.copy(sharing = it)
-                                onPersist(state)
-                            },
-                            title = text.sharing,
-                            summary = text.sharingDescription,
-                        )
-                        SwitchPreference(
                             checked = state.playerGlass,
                             onCheckedChange = {
                                 state = state.copy(playerGlass = it)
@@ -157,6 +157,18 @@ internal fun MiuixSettingsPage(
                             },
                             title = text.playerGlass,
                             summary = text.playerGlassDescription,
+                        )
+                        OverlayDropdownPreference(
+                            items = styleLabels,
+                            selectedIndex = currentStyleIndex,
+                            title = text.popupGlassStyle,
+                            summary = text.popupGlassStyleDescription,
+                            onSelectedIndexChange = { index ->
+                                styles.getOrNull(index)?.let { style ->
+                                    state = state.copy(popupGlassStyle = style)
+                                    onPersist(state)
+                                }
+                            },
                         )
                         SwitchPreference(
                             checked = state.playerHandle,
@@ -186,6 +198,21 @@ internal fun MiuixSettingsPage(
                             title = text.volumeBar,
                             summary = if (oplusUnsupported) text.volumeBarOplusUnsupported else null,
                         )
+                    }
+                }
+
+                item("sharing") {
+                    SmallTitle(text = text.shareAndDownload)
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        SwitchPreference(
+                            checked = state.sharing,
+                            onCheckedChange = {
+                                state = state.copy(sharing = it)
+                                onPersist(state)
+                            },
+                            title = text.sharing,
+                            summary = text.sharingDescription,
+                        )
                         SwitchPreference(
                             checked = state.contentDownloads,
                             onCheckedChange = {
@@ -194,24 +221,6 @@ internal fun MiuixSettingsPage(
                             },
                             title = text.contentDownloads,
                             summary = text.contentDownloadsDescription,
-                        )
-                    }
-                }
-
-                item("popup") {
-                    SmallTitle(text = text.popupGlassStyle)
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        OverlayDropdownPreference(
-                            items = styleLabels,
-                            selectedIndex = currentStyleIndex,
-                            title = text.popupGlassStyle,
-                            summary = text.popupGlassStyleDescription,
-                            onSelectedIndexChange = { index ->
-                                styles.getOrNull(index)?.let { style ->
-                                    state = state.copy(popupGlassStyle = style)
-                                    onPersist(state)
-                                }
-                            },
                         )
                     }
                 }
@@ -228,6 +237,18 @@ internal fun MiuixSettingsPage(
                             title = text.autoTransition,
                             summary = text.autoTransitionDescription,
                         )
+                        OverlayDropdownPreference(
+                            items = durationLabels,
+                            selectedIndex = currentDurationIndex,
+                            title = text.autoTransitionDuration,
+                            summary = text.autoTransitionDurationDescription,
+                            onSelectedIndexChange = { index ->
+                                durations.getOrNull(index)?.let { seconds ->
+                                    state = state.copy(autoTransitionDuration = seconds)
+                                    onPersist(state)
+                                }
+                            },
+                        )
                         SwitchPreference(
                             checked = state.autoTransitionSpeedMatch,
                             onCheckedChange = {
@@ -235,6 +256,7 @@ internal fun MiuixSettingsPage(
                                 onPersist(state)
                             },
                             title = text.autoTransitionSpeedMatch,
+                            summary = text.autoTransitionSpeedMatchDescription,
                         )
                         SwitchPreference(
                             checked = state.autoTransitionAnimate,
