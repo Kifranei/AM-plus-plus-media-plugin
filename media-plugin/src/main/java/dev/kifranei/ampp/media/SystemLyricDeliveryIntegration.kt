@@ -19,7 +19,7 @@ import io.github.proify.lyricon.lyric.model.Song
 /**
  * Captures Apple Music lyrics / position with the same contracts as [LyriconIntegration]
  * (independent of whether Lyricon is installed) and fans out to Meizu ticker,
- * media-notification lyrics, SuperLyric and Lyric Getter — Halcyon's system lyric sinks.
+ * SuperLyric and Lyric Getter — Halcyon's system lyric sinks.
  */
 internal class SystemLyricDeliveryIntegration(
     private val application: Application,
@@ -29,11 +29,10 @@ internal class SystemLyricDeliveryIntegration(
 ) {
     data class Options(
         val meizuTicker: Boolean,
-        val mediaNotificationLyrics: Boolean,
         val superLyric: Boolean,
         val lyricGetter: Boolean,
     ) {
-        val anyEnabled get() = meizuTicker || mediaNotificationLyrics || superLyric || lyricGetter
+        val anyEnabled get() = meizuTicker || superLyric || lyricGetter
     }
 
     private var result: TargetCapabilityInstall? = null
@@ -47,7 +46,6 @@ internal class SystemLyricDeliveryIntegration(
     @Volatile private var running = false
 
     private val ticker = MeizuTickerBridge(application)
-    private val mediaNotification = MediaNotificationLyricBridge()
     private val superLyric = SuperLyricBridge()
     private val lyricGetter = LyricGetterBridge(application)
 
@@ -167,7 +165,6 @@ internal class SystemLyricDeliveryIntegration(
                     main.post {
                         if (!scope.isActive) return@post
                         session = owner
-                        mediaNotification.attachSession(owner, metadata)
                         val id = metadata?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)?.takeIf { it.isNotBlank() }
                         val meta = id?.let {
                             LiveLyricSongMeta(
@@ -216,7 +213,6 @@ internal class SystemLyricDeliveryIntegration(
             })
 
             if (options.meizuTicker) ticker.setEnabled(true)
-            if (options.mediaNotificationLyrics) mediaNotification.setEnabled(true)
             if (options.superLyric) superLyric.setEnabled(true)
             if (options.lyricGetter) lyricGetter.setEnabled(true)
 
@@ -225,7 +221,6 @@ internal class SystemLyricDeliveryIntegration(
                 main.post {
                     main.removeCallbacksAndMessages(null)
                     ticker.destroy()
-                    mediaNotification.destroy()
                     superLyric.destroy()
                     lyricGetter.destroy()
                     playback = null
@@ -249,7 +244,6 @@ internal class SystemLyricDeliveryIntegration(
 
             val parts = buildList {
                 if (options.meizuTicker) add("魅族Ticker")
-                if (options.mediaNotificationLyrics) add("媒体通知歌词")
                 if (options.superLyric) add(if (superLyric.isAvailable()) "SuperLyric" else "SuperLyric(未安装)")
                 if (options.lyricGetter) add(if (lyricGetter.isAvailable()) "LyricGetter" else "LyricGetter(未安装)")
             }
@@ -273,7 +267,6 @@ internal class SystemLyricDeliveryIntegration(
 
     private fun fanout(line: LiveLyricLine?, positionMs: Long, playing: Boolean) {
         runCatching { if (options.meizuTicker) ticker.onLyric(songMeta, line, positionMs, playing) }
-        runCatching { if (options.mediaNotificationLyrics) mediaNotification.onLyric(songMeta, line, positionMs, playing) }
         runCatching { if (options.superLyric) superLyric.onLyric(songMeta, line, positionMs, playing) }
         runCatching { if (options.lyricGetter) lyricGetter.onLyric(songMeta, line, positionMs, playing) }
     }

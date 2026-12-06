@@ -1924,5 +1924,74 @@
     "semanticsLayoutKey": "GetTextLayoutResult",
     "composeAlbumFragmentClass": "com.apple.android.music.collection2.fragment.AlbumPageFragment",
     "composeAlbumModelClass": "com.apple.android.music.collection2.viewmodel.AlbumViewModel"
+  },
+  "monet": {
+    "schemaVersion": 1,
+    "playerRootId": "player_root",
+    "accent": [
+      {
+        "name": "key_color",
+        "role": "accent"
+      },
+      {
+        "name": "key_color_light",
+        "role": "accent"
+      },
+      {
+        "name": "key_color_dark",
+        "role": "accent"
+      },
+      {
+        "name": "color_primary",
+        "role": "accent"
+      },
+      {
+        "name": "color_primary_disabled",
+        "role": "accent"
+      },
+      {
+        "name": "color_primary_disabled_track",
+        "role": "accent"
+      },
+      {
+        "name": "color_primary_pressed",
+        "role": "accent"
+      },
+      {
+        "name": "color_primary_rollover",
+        "role": "accent"
+      },
+      {
+        "name": "color_primary_gradient_start",
+        "role": "accent"
+      },
+      {
+        "name": "color_primary_crossfade_bottom",
+        "role": "accent"
+      }
+    ],
+    "player": [
+      {
+        "name": "player_vibrant_primary"
+      },
+      {
+        "name": "player_vibrant_secondary"
+      },
+      {
+        "name": "player_vibrant_tertiary"
+      },
+      {
+        "name": "player_vibrant_quarternary"
+      },
+      {
+        "name": "player_vibrant_35"
+      },
+      {
+        "name": "player_seekbar_color"
+      },
+      {
+        "name": "player_progress_path_color"
+      }
+    ]
   }
 }

@@ -38,6 +38,13 @@ val hostRendering = listOf(
     "org.jetbrains:annotations:26.1.0",
 )
 
+val composeRuntimeGroups = listOf(
+    "androidx.compose.animation", "androidx.compose.foundation", "androidx.compose.material3",
+    "androidx.compose.runtime", "androidx.compose.ui",
+    "org.jetbrains.compose.animation", "org.jetbrains.compose.foundation", "org.jetbrains.compose.material3",
+    "org.jetbrains.compose.runtime", "org.jetbrains.compose.ui",
+)
+
 dependencies {
     // These SDK and rendering classes are supplied by AM++; never bundle them in code.jar.
     compileOnly(hostSdk)
@@ -53,30 +60,30 @@ dependencies {
     implementation("top.yukonga.miuix.kmp:miuix-ui:0.9.4") {
         exclude(group = "org.jetbrains.compose")
         exclude(group = "org.jetbrains.kotlin")
-        exclude(group = "androidx.compose")
+        composeRuntimeGroups.forEach { exclude(group = it) }
         exclude(group = "androidx.navigationevent")
     }
     implementation("top.yukonga.miuix.kmp:miuix-preference:0.9.4") {
         exclude(group = "org.jetbrains.compose")
         exclude(group = "org.jetbrains.kotlin")
-        exclude(group = "androidx.compose")
+        composeRuntimeGroups.forEach { exclude(group = it) }
         exclude(group = "androidx.navigationevent")
     }
     // Miuix references these; host does not provide them.
     implementation("androidx.navigationevent:navigationevent-compose:1.1.2") {
         exclude(group = "org.jetbrains.compose")
         exclude(group = "org.jetbrains.kotlin")
-        exclude(group = "androidx.compose")
+        composeRuntimeGroups.forEach { exclude(group = it) }
     }
     implementation("androidx.navigationevent:navigationevent:1.1.2") {
         exclude(group = "org.jetbrains.compose")
         exclude(group = "org.jetbrains.kotlin")
-        exclude(group = "androidx.compose")
+        composeRuntimeGroups.forEach { exclude(group = it) }
     }
     implementation("org.jetbrains.compose.material3:material3-window-size-class:1.12.0-alpha03") {
         exclude(group = "org.jetbrains.compose")
         exclude(group = "org.jetbrains.kotlin")
-        exclude(group = "androidx.compose")
+        composeRuntimeGroups.forEach { exclude(group = it) }
     }
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

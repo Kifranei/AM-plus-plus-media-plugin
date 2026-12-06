@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** SDK v1 entry; registration, resources and configuration belong to this ZIP. */
 /** Shown in diagnostics; kept in sync with media-plugin/plugin.json by PluginProfileSelectionTest. */
-internal const val PLUGIN_BUILD = "1.3.8/20"
+internal const val PLUGIN_BUILD = "1.4.0/22"
 
 class MediaIntegrationsPlugin : AmppPlugin() {
     private lateinit var runtime: PluginContext
@@ -40,7 +40,7 @@ class MediaIntegrationsPlugin : AmppPlugin() {
         // Resolve contracts before any capability registers; all host knowledge stays in this ZIP.
         // A profile without these contracts only loses Lyricon (its install reports Unsupported); never the whole plugin.
         val needsLyricContracts = configured.lyricon || configured.meizuTicker ||
-            configured.mediaNotificationLyrics || configured.superLyric || configured.lyricGetter
+            configured.superLyric || configured.lyricGetter
         if (needsLyricContracts) runCatching {
             listOf("lyrics-install-method", "player-metadata-publish-method", "metadata-to-playback-item-method")
                 .forEach(PluginProfiles::method)
@@ -78,14 +78,17 @@ class MediaIntegrationsPlugin : AmppPlugin() {
                 }
             } finally { MediaDiag.capability = null }
         }
-        install("Player artwork recovery", true, "shared:applemusic-player-artwork-measurement") {
+        install(text.monetCoverColor, configured.monetMode.affectsPlayer && PluginProfiles.supports("monet"), "shared:applemusic-monet-cover-color") {
+            MonetIntegration(runtime, configured.monetMode).install()
+        }
+        install("Player artwork recovery", PluginProfiles.supports("playerRecovery"), "shared:applemusic-player-artwork-measurement") {
             PlayerArtworkRecovery(build).install()
         }
-        install("Player background recovery", true, "shared:applemusic-player-background-recovery") {
+        install("Player background recovery", PluginProfiles.supports("playerRecovery"), "shared:applemusic-player-background-recovery") {
             PlayerBackgroundRecovery(build).install()
         }
         var downloads: ContentDownloadsIntegration? = null
-        install(text.contentDownloads, configured.contentDownloads, "shared:applemusic-content-downloads") {
+        install(text.contentDownloads, configured.contentDownloads && PluginProfiles.supports("contentDownloads"), "shared:applemusic-content-downloads") {
             val integration = ContentDownloadsIntegration(app, loader, build)
             val result = integration.install()
             if (result is TargetCapabilityInstall.Active) {
@@ -94,50 +97,49 @@ class MediaIntegrationsPlugin : AmppPlugin() {
             }
             result
         }
-        install("Player TTML download", downloads != null, "shared:applemusic-player-ttml-download") {
+        install("Player TTML download", downloads != null && PluginProfiles.supports("contentDownloads"), "shared:applemusic-player-ttml-download") {
             PlayerContentDownloadsIntegration(build, checkNotNull(downloads)).install()
         }
-        install(text.lyricon, configured.lyricon, "shared:applemusic-lyricon-provider") {
+        install(text.lyricon, configured.lyricon && PluginProfiles.supports("lyricon"), "shared:applemusic-lyricon-provider") {
             LyriconIntegration(app, loader, build, CurrentSongCache()).install()
         }
         val systemLyricOptions = SystemLyricDeliveryIntegration.Options(
             meizuTicker = configured.meizuTicker,
-            mediaNotificationLyrics = configured.mediaNotificationLyrics,
             superLyric = configured.superLyric,
             lyricGetter = configured.lyricGetter,
         )
-        install(text.systemLyricDelivery, systemLyricOptions.anyEnabled, "shared:applemusic-system-lyric-delivery") {
+        install(text.systemLyricDelivery, systemLyricOptions.anyEnabled && PluginProfiles.supports("systemLyricDelivery"), "shared:applemusic-system-lyric-delivery") {
             SystemLyricDeliveryIntegration(app, loader, build, systemLyricOptions).install()
         }
-        install(text.iosControls, configured.iosControls, "shared:applemusic-player-output-button") {
+        install(text.iosControls, configured.iosControls && PluginProfiles.supports("iosControls"), "shared:applemusic-player-output-button") {
             IosMediaControls(app, loader, build).install()
         }
-        install(text.sharing, configured.sharing, "shared:applemusic-lyric-share-image") {
+        install(text.sharing, configured.sharing && PluginProfiles.supports("sharing"), "shared:applemusic-lyric-share-image") {
             CardSharingFeature().install(CardSharingIntegration(app, loader, build))
         }
-        install(text.qualityGlass, configured.playerGlass, "shared:applemusic-quality-disclosure") {
+        install(text.qualityGlass, configured.playerGlass && PluginProfiles.supports("playerGlass"), "shared:applemusic-quality-disclosure") {
             AudioQualityGlassFeature().install(AudioQualityIntegration(app, build))
         }
-        install(text.moreGlass, configured.playerGlass, "shared:applemusic-player-more-menu") {
+        install(text.moreGlass, configured.playerGlass && PluginProfiles.supports("playerGlass"), "shared:applemusic-player-more-menu") {
             PlayerMoreMenuIntegration(build, downloads).install()
         }
-        install(text.confirmationGlass, configured.playerGlass, "shared:applemusic-delete-confirmation") {
+        install(text.confirmationGlass, configured.playerGlass && PluginProfiles.supports("playerGlass"), "shared:applemusic-delete-confirmation") {
             PlayerDialogsIntegration(build, confirmation = true, sleep = false).install()
         }
-        install(text.sleepGlass, configured.playerGlass, "shared:applemusic-sleep-timer") {
+        install(text.sleepGlass, configured.playerGlass && PluginProfiles.supports("playerGlass"), "shared:applemusic-sleep-timer") {
             PlayerDialogsIntegration(build, confirmation = false, sleep = true).install()
         }
         // OPlus ROMs (ColorOS / realme UI / OxygenOS) ship a larger default DPI that breaks the volume bar.
         if (configured.volumeBar && OplusRomDetector.current) {
             status += "${text.volumeBar}: ${text.volumeBarOplusUnsupported}"
             runtime.log("${text.volumeBar}: force-disabled on OPlus ROM", null)
-        } else install(text.volumeBar, configured.volumeBar, "shared:applemusic-player-volume") {
+        } else install(text.volumeBar, configured.volumeBar && PluginProfiles.supports("volumeBar"), "shared:applemusic-player-volume") {
             PlayerVolumeIntegration(build).install()
         }
-        install(text.playerAppearance, configured.playerHandle || configured.systemCorners, "shared:applemusic-player-page-chrome") {
+        install(text.playerAppearance, (configured.playerHandle || configured.systemCorners) && PluginProfiles.supports("playerAppearance"), "shared:applemusic-player-page-chrome") {
             PlayerPageChromeIntegration(build, configured.playerHandle, configured.systemCorners).install()
         }
-        install(text.autoTransition, configured.autoTransition, "shared:applemusic-auto-transition") {
+        install(text.autoTransition, configured.autoTransition && PluginProfiles.supports("autoTransition"), "shared:applemusic-auto-transition") {
             AutoTransitionIntegration(build, loader,
                 enabled = { store.read().autoTransition },
                 defaultDurationSec = { store.read().autoTransitionDuration },
@@ -184,6 +186,9 @@ class MediaIntegrationsPlugin : AmppPlugin() {
                     initial = initial,
                     hostVersionCode = runtime.hostVersionCode.toInt(),
                     oplusUnsupported = OplusRomDetector.current,
+                    featureSupport = listOf("lyricon", "systemLyricDelivery", "iosControls", "playerGlass", "playerAppearance",
+                        "volumeBar", "sharing", "contentDownloads", "autoTransition", "monet")
+                        .associateWith(PluginProfiles::supports),
                     status = ArrayList(status),
                     onPersist = ::persist,
                 )

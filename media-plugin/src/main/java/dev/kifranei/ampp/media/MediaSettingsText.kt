@@ -63,10 +63,6 @@ internal class MediaSettingsText private constructor(private val chinese: Boolea
     val meizuTickerDescription get() = text(
         "通过 Flyme Ticker 通知在魅族状态栏显示当前歌词；不依赖词幕。默认关闭。",
         "Show the current lyric in the Flyme status bar via ticker notifications. Independent of Lyricon. Off by default.")
-    val mediaNotificationLyrics get() = text("媒体通知歌词", "Media notification lyrics")
-    val mediaNotificationLyricsDescription get() = text(
-        "将当前歌词写入媒体通知标题，供蓝牙设备、车机或系统媒体中心显示。默认关闭。",
-        "Write the current lyric into the media notification title for Bluetooth devices, car head units, or media centers. Off by default.")
     val superLyric get() = text("SuperLyric 投递", "SuperLyric delivery")
     val superLyricDescription get() = text(
         "向 SuperLyric 模块发送当前歌词（含逐字，若可用）。未安装模块时自动跳过。默认关闭。",
@@ -75,6 +71,13 @@ internal class MediaSettingsText private constructor(private val chinese: Boolea
     val lyricGetterDescription get() = text(
         "向 Lyric Getter 发送当前歌词。未安装模块时自动跳过。默认关闭。",
         "Publish the current lyric to Lyric Getter. Skipped if the module is absent. Off by default.")
+    val monetCoverColor get() = text("莫奈取色", "Monet cover color")
+    val monetCoverColorDescription get() = text(
+        "从当前播放的专辑封面提取主题色；后台取色、按封面缓存、切歌渐变并保证文字对比度。保存后重开 Apple Music 生效。",
+        "Derives a theme colour from the playing album cover. Extraction runs in the background, is cached per cover, fades on track changes and keeps text readable. Reopen Apple Music after saving.")
+    val monetOff get() = text("关闭（默认，保持原样）", "Off (default, untouched)")
+    val monetPlayer get() = text("仅播放页", "Player page only")
+    val monetApp get() = text("整个应用", "Whole app")
 
     companion object {
         fun forLanguage(language: String) = MediaSettingsText(language.equals("zh", ignoreCase = true))

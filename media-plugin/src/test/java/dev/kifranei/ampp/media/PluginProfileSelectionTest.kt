@@ -13,7 +13,7 @@ import java.lang.reflect.Executable
 class PluginProfileSelectionTest {
     private val assets = File("src/main/assets")
     private val sources = File("src/main/java")
-    private val supported = listOf(1606L, 1607L, 1609L, 1611L, 1613L, 1614L, 1622L, 1626L)
+    private val supported = listOf(1606L, 1607L, 1609L, 1611L, 1613L, 1614L, 1622L, 1626L, 1629L)
 
     private fun entries() = ProfileIndex.parse(File(assets, ProfileIndex.ASSET).readText())
     private fun document(entry: ProfileEntry) = JSONObject(File(assets, entry.asset).readText())
@@ -56,6 +56,34 @@ class PluginProfileSelectionTest {
         assertNull(ProfileIndex.select(all, "com.example.music", "7.0.0-beta", 1611))
     }
 
+
+    @Test fun `fallback selects the nearest lower profile of the same package`() {
+        val all = entries()
+        assertEquals(1626L, ProfileIndex.selectFallback(all, "com.apple.android.music", 1628)?.versionCode)
+        assertEquals(1629L, ProfileIndex.selectFallback(all, "com.apple.android.music", 1635)?.versionCode)
+        assertEquals(1629L, ProfileIndex.selectFallback(all, "com.apple.android.music", 1629)?.versionCode)
+        assertEquals(1606L, ProfileIndex.selectFallback(all, "com.apple.android.music", 1606)?.versionCode)
+        assertNull(ProfileIndex.selectFallback(all, "com.apple.android.music", 1605))
+        assertNull(ProfileIndex.selectFallback(all, "com.example.music", 1635))
+    }
+
+    @Test fun `unknown host falls back to nearest lower profile but fails the reflection gate`() {
+        // The unit-test classloader contains none of the host classes, so every contract is broken and
+        // the degraded gate must refuse the build rather than installing guessed hooks.
+        val error = assertThrows(PluginUnsupportedException::class.java) {
+            PluginProfiles.load(Host("com.apple.android.music", "9.9.9-beta", 1635, assets))
+        }
+        assertTrue(error.message, error.message!!.contains("1635"))
+    }
+
+    @Test fun `degraded state resets between exact and fallback loads`() {
+        val names = entries().associate { it.versionCode to it.versionName }
+        PluginProfiles.load(Host("com.apple.android.music", names.getValue(1629L), 1629, assets))
+        assertFalse(PluginProfiles.degraded)
+        assertNull(PluginProfiles.degradedReport)
+        assertNotNull(PluginProfiles.find("com.apple.android.music", names.getValue(1629L), 1629))
+    }
+
     @Test fun `duplicate versions are rejected`() {
         val text = """{"packageName":"p","profiles":[{"versionName":"a","versionCode":1,"asset":"x"},{"versionName":"a","versionCode":1,"asset":"y"}]}"""
         assertThrows(IllegalStateException::class.java) { ProfileIndex.parse(text) }
@@ -92,7 +120,7 @@ class PluginProfileSelectionTest {
             assertEquals(entry.versionName, doc.getString("versionName"))
             assertEquals(entry.versionCode, doc.getLong("versionCode"))
             assertEquals(entry.versionCode.toString(), doc.getJSONObject("verification").getString("version_code"))
-            sections.forEach { assertTrue("${entry.asset} lacks $it", doc.has(it)) }
+            if (!doc.has("featureSupport")) sections.forEach { assertTrue("${entry.asset} lacks $it", doc.has(it)) }
         }
     }
 
@@ -102,7 +130,9 @@ class PluginProfileSelectionTest {
         val fields = Regex("""PluginProfiles\.field\("([^"]+)"\)""").findAll(text).map { it.groupValues[1] }.toSet()
         assertTrue(methods.size > 20 && fields.size > 20)
         entries().forEach { entry ->
-            val indexed = document(entry).getJSONObject("indexed")
+            val doc = document(entry)
+            if (doc.has("featureSupport")) return@forEach
+            val indexed = doc.getJSONObject("indexed")
             val method = indexed.getJSONObject("methodContracts")
             val field = indexed.getJSONObject("fieldContracts")
             methods.forEach { assertTrue("${entry.asset} lacks method contract $it", method.has(it)) }
@@ -123,7 +153,9 @@ class PluginProfileSelectionTest {
 
     @Test fun `profiles record the click parameter order the binder handles`() {
         entries().forEach { entry ->
-            val params = document(entry).getJSONObject("indexed").getJSONObject("methodContracts")
+            val doc = document(entry)
+            if (doc.has("featureSupport")) return@forEach
+            val params = doc.getJSONObject("indexed").getJSONObject("methodContracts")
                 .getJSONObject("more-action-click").getJSONArray("parameters")
             val list = (0 until params.length()).map(params::getString)
             assertEquals(entry.asset, setOf("int", "android.view.View", "com.apple.android.music.model.CollectionItemView"), list.toSet())

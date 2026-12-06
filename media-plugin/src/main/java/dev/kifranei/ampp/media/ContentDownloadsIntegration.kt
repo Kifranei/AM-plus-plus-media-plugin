@@ -91,6 +91,10 @@ internal class ContentDownloadsIntegration(
                 CONTENT_DOWNLOAD_FIELDS.associateWith { key ->
                     installStage = "field $key"
                     PluginProfiles.field(key)
+                } + CONTENT_DOWNLOAD_OPTIONAL_FIELDS.mapNotNull { key ->
+                    // Optional captures: absent on hosts whose loader state machine changed shape
+                    // (1629 carries no resume label); the capture falls back to the direct argument.
+                    runCatching { key to PluginProfiles.field(key) }.getOrNull()
                 },
             )
             installStage = "class artistFragmentClass"
@@ -922,7 +926,9 @@ private val CONTENT_DOWNLOAD_METHODS = listOf(
     "compose-semantics", "semantics-root", "semantics-config", "semantics-children", "semantics-bounds", "annotated-text", "function-invoke", "glyph-bounds",
 ).map { if (it.startsWith("media-entity-")) it else "content-download-$it" }
 
-private val CONTENT_DOWNLOAD_FIELDS = listOf("loader-song-id", "loader-resume-label", "semantics-key-name", "semantics-action", "semantics-id", "rect-left", "rect-top", "rect-right", "rect-bottom")
+internal val CONTENT_DOWNLOAD_FIELDS = listOf("loader-song-id", "semantics-key-name", "semantics-action", "semantics-id", "rect-left", "rect-top", "rect-right", "rect-bottom")
+    .map { "content-download-$it" }
+internal val CONTENT_DOWNLOAD_OPTIONAL_FIELDS = listOf("loader-resume-label")
     .map { "content-download-$it" }
 
 internal const val CONTENT_DOWNLOAD_ANCHOR_GRACE_MS = 1500L

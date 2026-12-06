@@ -35,12 +35,12 @@ internal data class MediaSettings(
     val autoTransitionAnimate: Boolean = true,
     /** Flyme / Meizu status-bar ticker lyrics (Halcyon TickerBridge). Default off. */
     val meizuTicker: Boolean = false,
-    /** Write current lyric into the media notification / session title (Halcyon 媒体通知歌词). */
-    val mediaNotificationLyrics: Boolean = false,
     /** SuperLyric API publisher when the module is installed. Default off. */
     val superLyric: Boolean = false,
     /** Lyric Getter API publisher when the module is installed. Default off. */
     val lyricGetter: Boolean = false,
+    /** Cover-derived colour scope. Default off; player/app modes are mutually exclusive by construction. */
+    val monetMode: MonetMode = MonetMode.OFF,
 ) {
     fun encode() = JSONObject().apply {
         put("lyricon", lyricon); put("ios_controls", iosControls)
@@ -54,9 +54,9 @@ internal data class MediaSettings(
         put("auto_transition_speed_match", autoTransitionSpeedMatch)
         put("auto_transition_animate", autoTransitionAnimate)
         put("meizu_ticker", meizuTicker)
-        put("media_notification_lyrics", mediaNotificationLyrics)
         put("super_lyric", superLyric)
         put("lyric_getter", lyricGetter)
+        put("monet_mode", monetMode.storage)
     }.toString()
     companion object {
         fun decode(text: String): MediaSettings {
@@ -78,9 +78,9 @@ internal data class MediaSettings(
                 json.opt("auto_transition_speed_match") as? Boolean ?: false,
                 json.opt("auto_transition_animate") as? Boolean ?: true,
                 json.opt("meizu_ticker") as? Boolean ?: false,
-                json.opt("media_notification_lyrics") as? Boolean ?: false,
                 json.opt("super_lyric") as? Boolean ?: false,
                 json.opt("lyric_getter") as? Boolean ?: false,
+                MonetMode.decode(json.opt("monet_mode") as? String),
             )
         }
     }

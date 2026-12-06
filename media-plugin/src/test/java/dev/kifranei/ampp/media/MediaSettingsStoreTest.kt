@@ -83,6 +83,24 @@ class MediaSettingsStoreTest {
         store.write(store.read().copy(contentDownloads = false))
         assertEquals(original, store.read())
     }
+
+    @Test fun `monet mode defaults off, round-trips and tolerates unknown values`() {
+        assertEquals(MonetMode.OFF, MediaSettings().monetMode)
+        assertEquals(MonetMode.OFF, MediaSettings.decode("{}").monetMode)
+        assertEquals(MonetMode.OFF, MediaSettings.decode("{\"monet_mode\":\"garbage\"}").monetMode)
+        assertEquals(MonetMode.OFF, MediaSettings.decode("{\"monet_mode\":3}").monetMode)
+        MonetMode.values().forEach { mode ->
+            val store = MediaSettingsStore(temporary.newFolder())
+            store.write(MediaSettings(monetMode = mode))
+            assertEquals(mode, store.read().monetMode)
+        }
+        assertFalse(MonetMode.OFF.affectsPlayer)
+        assertTrue(MonetMode.PLAYER.affectsPlayer)
+        assertFalse(MonetMode.PLAYER.affectsApp)
+        assertTrue(MonetMode.APP.affectsPlayer)
+        assertTrue(MonetMode.APP.affectsApp)
+    }
+
     @Test fun `popup glass style defaults to bottom bar, round-trips and tolerates unknown values`() {
         assertEquals(PopupGlassStyle.BOTTOM_BAR, MediaSettings().popupGlassStyle)
         assertEquals(PopupGlassStyle.BOTTOM_BAR, MediaSettings.decode("{}").popupGlassStyle)
