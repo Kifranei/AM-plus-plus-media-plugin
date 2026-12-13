@@ -48,6 +48,30 @@ class ColorRoleBookTest {
         assertNull(book.replacement(night.accent, night, true, true))
     }
 
+    @Test fun appliedSurfaceWithModulatedAlphaTracksNextCover() {
+        val book = ColorRoleBook()
+        book.rememberApplied(night.background, ColorRole.Surface(SurfaceRole.BACKGROUND))
+        val other = checkNotNull(MonetCoverPalette.scheme(MonetCoverPalette.fromOklch(0.65, 0.15, 250.0), true))
+        // Translucent top-bar blur overlay derived from opaque applied background must update while keeping alpha.
+        val scrim = MonetCoverPalette.withAlpha(night.background, 0xCC)
+        val expected = MonetCoverPalette.withAlpha(other.background, 0xCC)
+        assertEquals(expected, book.replacement(scrim, other, includePlayer = false, includeAccent = true))
+        // Transparent gradient fade-out stop (alpha == 0) updates when ignoreAlphaForApplied is enabled.
+        val fadeStop = MonetCoverPalette.withAlpha(night.background, 0x00)
+        assertNull(book.replacement(fadeStop, other, includePlayer = false, includeAccent = true))
+        assertEquals(
+            MonetCoverPalette.withAlpha(other.background, 0x00),
+            book.replacement(fadeStop, other, includePlayer = false, includeAccent = true, ignoreAlphaForApplied = true),
+        )
+    }
+
+    @Test fun surfaceRoleCanBeExcludedForTextTinting() {
+        val book = ColorRoleBook()
+        book.rememberNative(0xFFFFFFFF.toInt(), ColorRole.Surface(SurfaceRole.BACKGROUND))
+        assertNull(book.replacement(0xFFFFFFFF.toInt(), night, includePlayer = false, includeAccent = true, includeSurface = false))
+        assertEquals(night.background, book.replacement(0xFFFFFFFF.toInt(), night, includePlayer = false, includeAccent = true, includeSurface = true))
+    }
+
     @Test fun appliedMemoryIsBounded() {
         val book = ColorRoleBook(appliedLimit = 4)
         (1..20).forEach { book.rememberApplied(0xFF000000.toInt() or it, ColorRole.Player) }

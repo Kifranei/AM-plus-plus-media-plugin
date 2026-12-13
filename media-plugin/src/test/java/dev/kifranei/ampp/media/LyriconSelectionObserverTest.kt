@@ -20,6 +20,19 @@ class LyriconSelectionObserverTest {
         assertTrue(model.selected.observers.isEmpty())
     }
 
+    @Test fun `mismatched observerClass self-heals by discovering observeForever parameter interface`() {
+        val model = Model()
+        val output = mutableListOf<Boolean>()
+        val remove = observeLyriconSelection(model, Model::class.java.getMethod("getSelectionSource"),
+            WrongObserver::class.java, output::add)
+        assertEquals(listOf(true), output)
+        model.selected.emit(false)
+        model.selected.emit(true)
+        assertEquals(listOf(true, false, true), output)
+        remove()
+        assertTrue(model.selected.observers.isEmpty())
+    }
+
     @Test fun `failed registration removes a partially registered observer`() {
         val model = Model()
         assertThrows(java.lang.reflect.InvocationTargetException::class.java) {
@@ -29,6 +42,7 @@ class LyriconSelectionObserverTest {
         assertTrue(model.selected.observers.isEmpty())
     }
 
+    interface WrongObserver { fun other(value: Any?) }
     interface Observer { fun onChanged(value: Any?) }
     class Source {
         val observers = HashSet<Observer>()

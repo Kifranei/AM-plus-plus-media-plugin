@@ -95,10 +95,22 @@ class MediaSettingsStoreTest {
             assertEquals(mode, store.read().monetMode)
         }
         assertFalse(MonetMode.OFF.affectsPlayer)
-        assertTrue(MonetMode.PLAYER.affectsPlayer)
-        assertFalse(MonetMode.PLAYER.affectsApp)
-        assertTrue(MonetMode.APP.affectsPlayer)
-        assertTrue(MonetMode.APP.affectsApp)
+        assertFalse(MonetMode.OFF.affectsApp)
+        assertFalse(MonetMode.OFF.affectsSurfaces)
+        assertFalse(MonetMode.COVER.affectsPlayer)
+        assertTrue(MonetMode.COVER.affectsApp)
+        assertFalse(MonetMode.COVER.affectsSurfaces)
+        assertTrue(MonetMode.COVER.usesCover)
+        assertFalse(MonetMode.SYSTEM.affectsPlayer)
+        assertTrue(MonetMode.SYSTEM.affectsApp)
+        assertTrue(MonetMode.SYSTEM.affectsSurfaces)
+        assertFalse(MonetMode.SYSTEM.usesCover)
+    }
+
+    @Test fun `legacy monet settings decode cleanly to cover or system mode`() {
+        assertEquals(MonetMode.COVER, MediaSettings.decode("{\"monet_mode\":\"cover\"}").monetMode)
+        assertEquals(MonetMode.SYSTEM, MediaSettings.decode("{\"monet_mode\":\"app\",\"monet_source\":\"system\"}").monetMode)
+        assertEquals(MonetMode.SYSTEM, MediaSettings.decode("{\"monet_mode\":\"system\"}").monetMode)
     }
 
     @Test fun `popup glass style defaults to bottom bar, round-trips and tolerates unknown values`() {
