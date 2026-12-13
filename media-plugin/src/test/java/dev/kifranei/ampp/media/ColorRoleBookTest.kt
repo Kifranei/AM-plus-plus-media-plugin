@@ -67,14 +67,26 @@ class ColorRoleBookTest {
 
     @Test fun surfaceRoleCanBeExcludedForTextTinting() {
         val book = ColorRoleBook()
-        book.rememberNative(0xFFFFFFFF.toInt(), ColorRole.Surface(SurfaceRole.BACKGROUND))
-        assertNull(book.replacement(0xFFFFFFFF.toInt(), night, includePlayer = false, includeAccent = true, includeSurface = false))
-        assertEquals(night.background, book.replacement(0xFFFFFFFF.toInt(), night, includePlayer = false, includeAccent = true, includeSurface = true))
+        val nativeSurface = 0xFF1C1C1E.toInt()
+        book.rememberNative(nativeSurface, ColorRole.Surface(SurfaceRole.SURFACE))
+        assertNull(book.replacement(nativeSurface, night, includePlayer = false, includeAccent = true, includeSurface = false))
+        assertEquals(night.surface, book.replacement(nativeSurface, night, includePlayer = false, includeAccent = true, includeSurface = true))
     }
 
     @Test fun appliedMemoryIsBounded() {
         val book = ColorRoleBook(appliedLimit = 4)
         (1..20).forEach { book.rememberApplied(0xFF000000.toInt() or it, ColorRole.Player) }
         assertNull(book.roleOf(0xFF000001.toInt())); assertNotNull(book.roleOf(0xFF000014.toInt()))
+    }
+
+    @Test
+    fun pureWhiteAndBlackAreNotRegisteredAsNativeSurfaces() {
+        val book = ColorRoleBook()
+        book.rememberNative(0xFFFFFFFF.toInt(), ColorRole.Surface(SurfaceRole.BACKGROUND))
+        book.rememberNative(0xFF000000.toInt(), ColorRole.Surface(SurfaceRole.BACKGROUND))
+        val darkScheme = MonetCoverPalette.scheme(0xFF3A6EA5.toInt(), night = true)!!
+        val lightScheme = MonetCoverPalette.scheme(0xFF3A6EA5.toInt(), night = false)!!
+        assertNull(book.replacement(0xFFFFFFFF.toInt(), darkScheme, includePlayer = false, includeAccent = true, includeSurface = true))
+        assertNull(book.replacement(0xFF000000.toInt(), lightScheme, includePlayer = false, includeAccent = true, includeSurface = true))
     }
 }
