@@ -75,13 +75,13 @@ internal class MediaSettingsText private constructor(private val chinese: Boolea
     val lyricGetterDescription get() = text(
         "向 Lyric Getter 发送当前歌词。未安装模块时自动跳过。默认关闭。",
         "Publish the current lyric to Lyric Getter. Skipped if the module is absent. Off by default.")
-    val monetCoverColor get() = text("封面主题色（Monet）", "Cover theme color (Monet)")
+    val monetCoverColor get() = text("莫奈动态取色（Monet）", "Monet dynamic theme")
     val monetCoverColorDescription get() = text(
-        "从当前播放的专辑封面提取主题色；后台取色、按封面缓存、切歌渐变并保证文字对比度。保存后重开 Apple Music 生效。",
-        "Derives a theme colour from the playing album cover. Extraction runs in the background, is cached per cover, fades on track changes and keeps text readable. Reopen Apple Music after saving.")
+        "支持歌曲封面仅控件取色，或系统动态取色全局应用（深浅色双兼容，严格保留播放页与歌词页原色）。保存后重开 Apple Music 生效。",
+        "Tint controls from the playing song's cover, or apply Android 12+ system dynamic colours across the app (Light & Dark, keeping Player and Lyrics untouched). Reopen Apple Music after saving.")
     val monetOff get() = text("关闭（默认，保持原样）", "Off (default, untouched)")
-    val monetPlayer get() = text("仅播放页", "Player page only")
-    val monetApp get() = text("整个应用", "Whole app")
+    val monetCover get() = text("歌曲封面取色（仅控件）", "Song cover (controls only)")
+    val monetSystem get() = text("系统动态取色（全局）", "System dynamic color (whole app)")
 
     companion object {
         fun forLanguage(language: String) = MediaSettingsText(language.equals("zh", ignoreCase = true))

@@ -87,7 +87,7 @@ class MediaIntegrationsPlugin : AmppPlugin() {
                 }
             } finally { MediaDiag.capability = null }
         }
-        install(text.monetCoverColor, configured.monetMode.affectsPlayer && PluginProfiles.supports("monet"), "shared:applemusic-monet-cover-color") {
+        install(text.monetCoverColor, configured.monetMode.isEnabled && PluginProfiles.supports("monet"), "shared:applemusic-monet-cover-color") {
             MonetIntegration(runtime, configured.monetMode).install()
         }
         install("Player artwork recovery", PluginProfiles.supports("playerRecovery"), "shared:applemusic-player-artwork-measurement") {

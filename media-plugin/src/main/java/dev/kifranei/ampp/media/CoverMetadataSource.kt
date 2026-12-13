@@ -26,9 +26,12 @@ internal class CoverMetadataSource(private val pipeline: CoverColorPipeline) {
                     albumArtist = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
                         ?: metadata.getString(MediaMetadata.METADATA_KEY_ARTIST),
                 )
-                val art: Bitmap? = metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+                val art: Any? = metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
                     ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_ART)
                     ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+                    ?: metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI)?.takeIf { it.isNotBlank() }
+                    ?: metadata.getString(MediaMetadata.METADATA_KEY_ART_URI)?.takeIf { it.isNotBlank() }
+                    ?: metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI)?.takeIf { it.isNotBlank() }
                 if (art == null || key == null) return
                 pipeline.submit(key, art)
             }

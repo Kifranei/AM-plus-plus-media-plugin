@@ -7,18 +7,30 @@ import java.nio.file.StandardCopyOption
 
 /**
  * [OFF] is the default: nothing is hooked and Apple Music is untouched.
- * [PLAYER] recolours the player-page colour resources (`player_*`).
- * [APP] additionally recolours the app accent family and already-inflated accent views.
+ * [COVER] derives accent colours from the currently playing song's cover artwork and recolours
+ * controls/accents only (native page backgrounds, Player, and Lyrics remain untouched).
+ * [SYSTEM] reads Android 12+ system dynamic wallpaper colours (`system_accent1_*` / `system_neutral*`)
+ * and applies them globally to accents, page backgrounds, and surfaces in both Light and Dark modes
+ * while strictly preserving native Player and Lyrics colours.
  * A change takes effect after Apple Music restarts.
  */
 internal enum class MonetMode(val storage: String) {
-    OFF("off"), PLAYER("player"), APP("app");
+    OFF("off"),
+    COVER("app"),
+    SYSTEM("system");
 
-    val affectsPlayer get() = this != OFF
-    val affectsApp get() = this == APP
+    val affectsPlayer get() = false
+    val affectsApp get() = this != OFF
+    val affectsSurfaces get() = this == SYSTEM
+    val usesCover get() = this == COVER
+    val isEnabled get() = this != OFF
 
     companion object {
-        fun decode(raw: String?): MonetMode = values().firstOrNull { it.storage.equals(raw?.trim(), ignoreCase = true) } ?: OFF
+        fun decode(raw: String?): MonetMode = when (raw?.trim()?.lowercase()) {
+            "app", "cover" -> COVER
+            "system" -> SYSTEM
+            else -> OFF
+        }
     }
 }
 

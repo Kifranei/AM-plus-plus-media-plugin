@@ -22,6 +22,11 @@ internal object AutoMixEqualizer {
 
     fun start(durationMs: Long, depthDb: Float = 8f, transitionMode: String = "FILTER_MIX") {
         stop()
+        // Global session-0 Equalizer triggers AudioFlinger headroom attenuation on Android 12-17
+        // (sudden volume drop at transition start and sudden jump back on stop/release).
+        FileLogger.log("eq: skipped global session-0 Equalizer to prevent volume drop (mode=$transitionMode)")
+        return
+        @Suppress("UNREACHABLE_CODE")
         runCatching {
             val e = Equalizer(0, 0)
             e.enabled = true

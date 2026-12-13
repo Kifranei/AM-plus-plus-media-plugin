@@ -10,23 +10,27 @@ import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-/** Colours derived from one cover; every value is opaque ARGB unless noted. */
+/** Colours derived from one seed (cover, custom, or system); every value is opaque ARGB unless noted. */
 internal data class MonetScheme(
     val seed: Int,
     val accent: Int,
     val accentPressed: Int,
     val accentRollover: Int,
     val accentGradientStart: Int,
-    /** Near-white tinted with the cover hue; callers re-apply their own alpha. */
+    /** Near-white tinted with the seed hue; callers re-apply their own alpha. */
     val playerTint: Int,
     val onAccent: Int,
     val night: Boolean,
+    val background: Int = if (night) 0xFF000000.toInt() else 0xFFFFFFFF.toInt(),
+    val surface: Int = if (night) 0xFF1C1C1E.toInt() else 0xFFF2F2F7.toInt(),
+    val surfaceVariant: Int = if (night) 0xFF2C2C2E.toInt() else 0xFFE5E5EA.toInt(),
+    val accentContainer: Int = if (night) 0xFF2B2B30.toInt() else 0xFFE8EAFF.toInt(),
 )
 
 /**
  * Android-free Monet-style derivation: a stable hue-sector quantiser picks the seed, then a
- * fixed-hue/chroma tonal ramp in Oklab produces roles with WCAG contrast guards.
- * Pure functions only, so it is safe to run on any background thread and to unit-test.
+ * fixed-hue/chroma tonal ramp in Oklab produces accent and Light/Dark surface roles with WCAG
+ * contrast guards. Pure functions only, safe on any background thread and unit-testable.
  */
 internal object MonetCoverPalette {
     const val MIN_SEED_CHROMA = 0.045
@@ -78,31 +82,65 @@ internal object MonetCoverPalette {
         return fromOklch(0.65, chroma, hue)
     }
 
-    /** Builds the role colours for [seed]; never throws, returns null for an invalid seed. */
+    /** Builds the accent and Light/Dark surface roles for [seed]; never throws. */
     fun scheme(seed: Int?, night: Boolean): MonetScheme? {
         seed ?: return null
         val lch = toOklch(seed)
         val hue = lch[2]
         val chroma = lch[1].coerceIn(0.10, 0.17)
-        val background = if (night) NIGHT_BACKGROUND else LIGHT_BACKGROUND
-        val accent = guarded(if (night) 0.76 else 0.55, chroma, hue, background)
+
+        // Clearly visible, balanced Monet surfaces tinted with the seed hue for OLED Dark and Light modes.
+        val appBackground = if (night) {
+            fromOklch(0.195, 0.032, hue)
+        } else {
+            fromOklch(0.965, 0.018, hue)
+        }
+        val appSurface = if (night) {
+            fromOklch(0.245, 0.038, hue)
+        } else {
+            fromOklch(0.930, 0.025, hue)
+        }
+        val appSurfaceVariant = if (night) {
+            fromOklch(0.300, 0.044, hue)
+        } else {
+            fromOklch(0.888, 0.032, hue)
+        }
+        val accentContainer = if (night) {
+            fromOklch(0.34, min(chroma, 0.095), hue)
+        } else {
+            fromOklch(0.86, min(chroma, 0.075), hue)
+        }
+
+        val accent = guarded(if (night) 0.78 else 0.52, chroma, hue, appBackground, towardsLight = night)
         val accentL = toOklch(accent)[0]
         val step = if (night) 0.06 else -0.06
         val pressed = fromOklch((accentL + step).coerceIn(0.2, 0.95), chroma, hue)
         val rollover = fromOklch((accentL + 2 * step).coerceIn(0.2, 0.95), chroma, hue)
         val gradientStart = fromOklch((accentL + 0.08).coerceIn(0.2, 0.95), chroma * 0.9, hue)
         val tint = fromOklch(0.96, min(lch[1], 0.035), hue)
-        val onAccent = if (contrast(accent, 0xFF000000.toInt()) >= contrast(accent, 0xFFFFFFFF.toInt())) {
-            0xFF000000.toInt()
+        val onAccent = if (contrast(accent, NIGHT_BACKGROUND) >= contrast(accent, LIGHT_BACKGROUND)) {
+            NIGHT_BACKGROUND
         } else {
-            0xFFFFFFFF.toInt()
+            LIGHT_BACKGROUND
         }
-        return MonetScheme(seed, accent, pressed, rollover, gradientStart, tint, onAccent, night)
+        return MonetScheme(
+            seed = seed,
+            accent = accent,
+            accentPressed = pressed,
+            accentRollover = rollover,
+            accentGradientStart = gradientStart,
+            playerTint = tint,
+            onAccent = onAccent,
+            night = night,
+            background = appBackground,
+            surface = appSurface,
+            surfaceVariant = appSurfaceVariant,
+            accentContainer = accentContainer,
+        )
     }
 
     /** Moves lightness away from [background] until WCAG contrast is at least [MIN_CONTRAST]. */
-    private fun guarded(startL: Double, chroma: Double, hue: Double, background: Int): Int {
-        val towardsLight = background == NIGHT_BACKGROUND
+    private fun guarded(startL: Double, chroma: Double, hue: Double, background: Int, towardsLight: Boolean): Int {
         var l = startL
         var color = fromOklch(l, chroma, hue)
         var guard = 0
