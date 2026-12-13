@@ -1,8 +1,11 @@
 package dev.kifranei.ampp.media
 
 import android.app.Application
+import android.app.Dialog
 import android.os.Build
+import dev.amenhancer.plugin.api.PluginCall
 import dev.amenhancer.plugin.api.PluginContext
+import dev.amenhancer.plugin.api.PluginHook
 import java.util.concurrent.Executors
 
 /**
@@ -47,7 +50,21 @@ internal class MonetIntegration(
             val playerRoot = app.resources.getIdentifier(profile.playerRootId, "id", runtime.hostPackageName)
             val live = LiveRecolor(app, mode, state, book, playerRoot)
             live.start()
+            val dialogHook = if (mode.affectsSurfaces) {
+                runCatching {
+                    val showMethod = Dialog::class.java.getDeclaredMethod("show")
+                    val guard = FailOpen("dialog monet hook") {}
+                    runtime.hooks.hook(showMethod, false, object : PluginHook {
+                        override fun after(call: PluginCall) = guard.run(Unit) {
+                            if (call.throwable != null) return@run
+                            (call.receiver as? Dialog)?.let { live.recolorDialog(it) }
+                            Unit
+                        }
+                    })
+                }.getOrNull()
+            } else null
             runtime.onClose {
+                runCatching { dialogHook?.close() }
                 runCatching { coverSource?.close() }
                 runCatching { composeSync?.close() }
                 runCatching { live.close() }

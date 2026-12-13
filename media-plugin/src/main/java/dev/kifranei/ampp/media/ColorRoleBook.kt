@@ -27,7 +27,15 @@ internal class ColorRoleBook(private val appliedLimit: Int = 160) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, ColorRole>) = size > appliedLimit
     }
 
-    fun rememberNative(argb: Int, role: ColorRole) { native.putIfAbsent(argb, role) }
+    fun rememberNative(argb: Int, role: ColorRole) {
+        if (role is ColorRole.Surface) {
+            val rgb = argb and 0x00FFFFFF
+            // Pure black/white are shared by text, icons, and backgrounds across light/dark modes;
+            // never register them as mode-agnostic native surfaces.
+            if (rgb == 0x000000 || rgb == 0xFFFFFF) return
+        }
+        native.putIfAbsent(argb, role)
+    }
 
     fun rememberApplied(argb: Int, role: ColorRole) {
         if (native.containsKey(argb)) return

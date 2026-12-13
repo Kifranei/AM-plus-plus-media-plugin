@@ -2,6 +2,7 @@ package dev.kifranei.ampp.media
 
 import android.animation.ValueAnimator
 import android.app.Activity
+import android.app.Dialog
 import android.app.Application
 import android.content.Context
 import android.content.ContextWrapper
@@ -137,6 +138,71 @@ internal class LiveRecolor(
         }.getOrNull()
     }
 
+    /** Re-tints a newly shown Dialog / BottomSheetDialog window (outside Activity.window). */
+    fun recolorDialog(dialog: Dialog) {
+        if (closed || !mode.affectsSurfaces) return
+        if (!mode.affectsPlayer && isExcludedClassName(dialog.javaClass.name)) return
+        val ref = WeakReference(dialog)
+        fun pass() {
+            guard.run(Unit) {
+                if (closed) return@run
+                val d = ref.get() ?: return@run
+                if (!d.isShowing) return@run
+                val root = d.window?.peekDecorView() ?: return@run
+                val night = (d.context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+                val scheme = state.scheme(night) ?: return@run
+                recolorStandaloneRoot(root, scheme)
+            }
+        }
+        main.post { pass() }
+        main.postDelayed({ pass() }, 120L)
+    }
+
+    private fun recolorStandaloneRoot(root: View, scheme: MonetScheme) {
+        val targets = ArrayList<Target>()
+        val stack = ArrayDeque<View>()
+        stack.addLast(root)
+        var visited = 0
+        while (stack.isNotEmpty() && visited++ < MAX_VIEWS && targets.size < MAX_TARGETS) {
+            val view = stack.removeLast()
+            val inPlayer = isExcludedView(view)
+            if (inPlayer && !mode.affectsPlayer) continue
+            val navigation = collectNavigation(view, scheme, into = targets)
+            if (!navigation) {
+                collect(
+                    view = view,
+                    scheme = scheme,
+                    includeAccent = mode.affectsApp && !inPlayer,
+                    includeSurface = mode.affectsSurfaces && !inPlayer,
+                    includePlayer = mode.affectsPlayer && inPlayer,
+                    into = targets,
+                )
+            }
+            if (view is ViewGroup && !navigation) {
+                for (i in 0 until view.childCount) stack.addLast(view.getChildAt(i))
+            }
+        }
+        if (targets.isEmpty()) return
+        targets.forEach { it.remember(book) }
+        targets.forEach { if (it.view.isAttachedToWindow) it.apply(1f) }
+        root.invalidate()
+    }
+
+    private fun findExtraWindowRoots(activityRoot: View): List<View> = runCatching {
+        val wmgClass = Class.forName("android.view.WindowManagerGlobal")
+        val wmg = wmgClass.getMethod("getInstance").invoke(null) ?: return@runCatching emptyList()
+        val viewsField = wmgClass.getDeclaredField("mViews").apply { isAccessible = true }
+        val views = viewsField.get(wmg) as? List<*> ?: return@runCatching emptyList()
+        val out = ArrayList<View>()
+        for (item in views) {
+            val v = item as? View ?: continue
+            if (v === activityRoot || !v.isAttachedToWindow) continue
+            if (!mode.affectsPlayer && isExcludedClassName(v.javaClass.name)) continue
+            out += v
+        }
+        out
+    }.getOrDefault(emptyList())
+
     private fun unwrapActivity(context: Context?): Activity? {
         var c = context
         var depth = 0
@@ -250,6 +316,11 @@ internal class LiveRecolor(
         val playerRoot: View? = if (playerRootId != 0) root.findViewById(playerRootId) else null
         val stack = ArrayDeque<View>()
         stack.addLast(root)
+        if (mode.affectsSurfaces) {
+            for (extra in findExtraWindowRoots(root)) {
+                stack.addLast(extra)
+            }
+        }
         var visited = 0
         while (stack.isNotEmpty() && visited++ < MAX_VIEWS && targets.size < MAX_TARGETS) {
             val view = stack.removeLast()

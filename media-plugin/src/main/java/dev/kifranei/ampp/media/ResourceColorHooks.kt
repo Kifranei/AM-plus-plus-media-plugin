@@ -121,8 +121,11 @@ internal class ResourceColorHooks(
         val scheme = scheme(resources) ?: return
         val parts = StatefulColors.parts(list) ?: return
         val includePlayer = mode.affectsPlayer && role == ColorRole.Player
+        // Only allow Surface remapping when this stateful ColorStateList itself is a profiled surface resource;
+        // text/icon/checkbox selectors must never have white/black remapped to page background colours.
+        val includeSurface = mode.affectsSurfaces && role is ColorRole.Surface
         val colors = StatefulColors.remap(parts) {
-            book.replacement(it, scheme, includePlayer, mode.affectsApp, includeSurface = mode.affectsSurfaces)
+            book.replacement(it, scheme, includePlayer, mode.affectsApp, includeSurface = includeSurface)
         } ?: return
         parts.colors.forEachIndexed { i, from -> book.roleOf(from)?.let { book.rememberApplied(colors[i], it) } }
         call.returnResult(StatefulColors.build(parts, colors))
