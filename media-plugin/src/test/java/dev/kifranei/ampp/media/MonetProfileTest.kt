@@ -11,7 +11,7 @@ class MonetProfileTest {
     private fun document(code: Long) = JSONObject(File(assets, entries.first { it.versionCode == code }.asset).readText())
 
     @Test fun `verified Monet sections ship with the builds inherited from the standalone plugin`() {
-        val expected = setOf(1606L, 1607L, 1609L, 1611L, 1613L, 1614L, 1629L)
+        val expected = setOf(1606L, 1607L, 1609L, 1611L, 1613L, 1614L, 1629L, 1631L)
         val actual = entries.filter { document(it.versionCode).has("monet") }.map { it.versionCode }.toSet()
         assertEquals(expected, actual)
     }
@@ -36,8 +36,16 @@ class MonetProfileTest {
     }
 
 
-    @Test fun `fallback contract is the verified 1614-style aliased resource family`() {
-        assertEquals(MonetProfile.parse(document(1614)), MonetProfile.fallback)
+    @Test fun `fallback contract covers the 1614 resource family and default app surfaces`() {
+        val base1614 = MonetProfile.parse(document(1614))!!
+        val fb = MonetProfile.fallback
+        assertEquals(base1614.player, fb.player)
+        assertEquals(base1614.playerRootId, fb.playerRootId)
+        assertTrue(fb.accent.map { it.name }.containsAll(base1614.accent.map { it.name }))
+        assertTrue(fb.surface.any { it.role == SurfaceRole.BACKGROUND })
+        assertTrue(fb.surface.any { it.role == SurfaceRole.SURFACE })
+        assertTrue(fb.surface.any { it.role == SurfaceRole.SURFACE_VARIANT })
+        assertTrue(fb.surface.any { it.role == SurfaceRole.ACCENT_CONTAINER })
     }
 
     @Test fun `broken Monet sections are rejected`() {

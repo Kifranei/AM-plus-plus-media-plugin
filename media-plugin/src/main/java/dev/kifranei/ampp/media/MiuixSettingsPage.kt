@@ -68,7 +68,7 @@ internal fun MiuixSettingsPage(
     val durationLabels = durations.map { text.autoTransitionDurationLabel(it) }
     val currentDurationIndex = durations.indexOfFirst { it == state.autoTransitionDuration }.let { if (it < 0) 0 else it }
     val monetModes = MonetMode.values()
-    val monetLabels = listOf(text.monetOff, text.monetPlayer, text.monetApp)
+    val monetLabels = listOf(text.monetOff, text.monetCover, text.monetSystem)
     val currentMonetIndex = monetModes.indexOf(state.monetMode).coerceAtLeast(0)
     fun supported(feature: String) = featureSupport[feature] ?: true
 

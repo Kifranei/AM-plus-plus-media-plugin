@@ -4,16 +4,20 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executor
 
-/** Seed of the current cover plus memoised per-theme schemes. Reads are lock-free and allocation-free. */
-internal class MonetState(initialSeed: Int?) {
+/** Seed of the current theme (cover, custom, or system) plus memoised per-theme schemes. */
+internal class MonetState(
+    initialSeed: Int?,
+    private val schemeOverride: ((Boolean) -> MonetScheme?)? = null,
+) {
     @Volatile private var seed: Int? = initialSeed
     private val schemes = ConcurrentHashMap<Long, MonetScheme>()
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
 
     fun currentSeed() = seed
 
-    /** The scheme for the current seed, or null while no cover colour is known (native colours stay). */
+    /** The scheme for the current seed/source, or null while no colour is known (native colours stay). */
     fun scheme(night: Boolean): MonetScheme? {
+        schemeOverride?.invoke(night)?.let { return it }
         val s = seed ?: return null
         val key = (s.toLong() shl 1) or (if (night) 1L else 0L)
         schemes[key]?.let { return it }
@@ -29,6 +33,11 @@ internal class MonetState(initialSeed: Int?) {
         seed = next
         listeners.forEach { it() }
         return true
+    }
+
+    fun notifyChanged() {
+        schemes.clear()
+        listeners.forEach { it() }
     }
 
     fun addListener(listener: () -> Unit): AutoCloseable {

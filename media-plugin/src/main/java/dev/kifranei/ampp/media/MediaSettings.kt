@@ -39,7 +39,7 @@ internal data class MediaSettings(
     val superLyric: Boolean = false,
     /** Lyric Getter API publisher when the module is installed. Default off. */
     val lyricGetter: Boolean = false,
-    /** Cover-derived colour scope. Default off; player/app modes are mutually exclusive by construction. */
+    /** Monet theme mode: OFF, COVER (controls only), or SYSTEM (global, excluding Player & Lyrics). */
     val monetMode: MonetMode = MonetMode.OFF,
 ) {
     fun encode() = JSONObject().apply {
@@ -64,6 +64,9 @@ internal data class MediaSettings(
             val legacyChrome = json.opt("player_chrome") as? Boolean ?: false
             val legacyGlass = listOf("quality_glass", "more_glass", "confirmation_glass", "sleep_glass")
                 .any { json.opt(it) == true }
+            val decodedMode = MonetMode.decode(json.opt("monet_mode") as? String)
+            val legacySource = (json.opt("monet_source") as? String)?.trim()?.lowercase()
+            val monetMode = if (decodedMode == MonetMode.COVER && legacySource == "system") MonetMode.SYSTEM else decodedMode
             return MediaSettings(json.opt("lyricon") as? Boolean ?: false,
                 json.opt("ios_controls") as? Boolean ?: false,
                 json.opt("sharing") as? Boolean ?: (json.opt("lyrics_sharing") as? Boolean ?: false),
@@ -80,7 +83,7 @@ internal data class MediaSettings(
                 json.opt("meizu_ticker") as? Boolean ?: false,
                 json.opt("super_lyric") as? Boolean ?: false,
                 json.opt("lyric_getter") as? Boolean ?: false,
-                MonetMode.decode(json.opt("monet_mode") as? String),
+                monetMode,
             )
         }
     }

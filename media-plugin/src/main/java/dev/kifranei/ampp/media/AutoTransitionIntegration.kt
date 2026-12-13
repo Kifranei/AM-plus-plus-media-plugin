@@ -76,6 +76,7 @@ internal class AutoTransitionIntegration(
     private var gainController: Runnable? = null
     private var transitionCurve: FadeCurve = FadeCurve.GENTLE
     private var transitionDurationMs: Long = 0L
+    @Volatile private var effectiveTransitionDurationMs: Long = 0L
     @Volatile private var crossfadeStartTimeMs = 0L
     @Volatile private var lastTransitionEndMs = 0L  // crossfade 开始时间（用于计算正确进度）
     @Volatile private var exoMediaPlayer: Any? = null
@@ -355,12 +356,23 @@ internal class AutoTransitionIntegration(
                         flog("plan=${plan.reason} duration=${plan.durationSec}s speed=${plan.speedRatio} cur=${analysis.current?.bpm} nxt=${analysis.next?.bpm} $curSilence $nxtSilence")
                         // 写入引擎字段：prepareForCrossFade 在 maybeStartCrossFading 内部被调用，
                         // 引擎随后读取 crossFadeDuration 字段——在这里写（09:53 验证 crossfade 正常不提前结束）
-                        setCrossFadeDurationField(param.thisObject, plan.durationSec)
+                        val outDurMs = holderDurationUs(param.args[0])?.div(1000L) ?: lastDurationMs
+                        val outPosMs = actualPositionMs() ?: lastPositionMs
+                        val remOutMs = if (outDurMs > 0L && outPosMs >= 0L) (outDurMs - outPosMs) else -1L
+                        val plannedMs = plan.durationSec * 1000L
+                        val effMs = if (remOutMs in 1_000L..60_000L) {
+                            minOf(plannedMs, remOutMs).coerceAtLeast(1_200L)
+                        } else {
+                            plannedMs.coerceAtLeast(1_500L)
+                        }
+                        effectiveTransitionDurationMs = effMs
+                        transitionDurationMs = effMs
+                        setCrossFadeDurationField(param.thisObject, ((effMs + 500L) / 1000L).toInt().coerceAtLeast(1))
                         // fallback 路径：crossingTimeUs 必须为 0（它是 fadeOut 绝对时间点，
                         // 写 duration 会让 doCrossFade 提前误判阶段），真实时长写到 transitionsMap。
                         writeFieldSafe(param.thisObject, "crossingTimeUs", 0f)
-                        syncTransitionsDuration(param.thisObject, plan.durationSec * 1_000_000L)
-                        flog("crossingTimeUs=0, transitionsDuration=${plan.durationSec}s")
+                        syncTransitionsDuration(param.thisObject, effMs * 1_000L)
+                        flog("crossingTimeUs=0, transitionsDuration=${effMs}ms (planned=${plan.durationSec}s rem=${remOutMs}ms)")
                         // 首静音/Intro 跳过：如果下一首开头有较长静音或 intro，
                         // 反射设置 fadeInPeriodHolder 的起始位置，跳过空白段。
                         // 取首静音和 intro 结束位置的较大值（至少 1 秒才跳过）。
@@ -422,6 +434,33 @@ internal class AutoTransitionIntegration(
                                 lastPlanSec = plan.durationSec
                                 setCrossFadeDurationField(fadeControl, plan.durationSec)
                                 flog("plan(pre)=${plan.reason} duration=${plan.durationSec}s speed=${plan.speedRatio} cur=${analysis.current?.bpm} nxt=${analysis.next?.bpm}")
+                            }
+                            // 关键修复：PlayerAudioFadeControl.setCrossFadeInProgress 只在
+                            // 1 <= (periodTimeUs - secondTrackOffsetUs) < 100_000 且 isComputeTransitionJobExecuted=true 时触发。
+                            // 主动按计划接歌点写入 secondTrackOffsetUs，避免引擎因 Long.MAX_VALUE 或滑过 100ms 窗口而漏触发/过晚触发。
+                            val outHolder = param.args.getOrNull(0)
+                            val inHolder = param.args.getOrNull(1)
+                            val rendererPosUs = (param.args.getOrNull(2) as? Long) ?: -1L
+                            if (outHolder != null && inHolder != null && rendererPosUs >= 0L && fadePhaseName(fadeControl) == "IDLE") {
+                                val outStartUs = holderStartUs(outHolder) ?: 0L
+                                val outDurUs = holderDurationUs(outHolder)
+                                val periodTimeUs = holderPeriodTimeUs(outHolder, rendererPosUs)
+                                if (outDurUs != null && outDurUs > 3_000_000L && periodTimeUs != null && periodTimeUs >= outStartUs) {
+                                    val endUs = outStartUs + outDurUs
+                                    val remainingUs = endUs - periodTimeUs
+                                    val desiredFadeUs = (plan.durationSec * 1_000_000L)
+                                        .coerceAtMost((outDurUs * 0.45).toLong())
+                                        .coerceAtLeast(2_000_000L)
+                                    val desiredOffsetUs = (endUs - desiredFadeUs).coerceAtLeast(outStartUs + 1_000_000L)
+                                    if (periodTimeUs < desiredOffsetUs) {
+                                        setLongField(fadeControl, "secondTrackOffsetUs", desiredOffsetUs)
+                                    } else if (remainingUs >= 1_500_000L) {
+                                        // 已到达/刚过计划接歌点：精准对齐到 10ms 窗口内并允许立即进入 setCrossFadeInProgress
+                                        setLongField(fadeControl, "secondTrackOffsetUs", (periodTimeUs - 10_000L).coerceAtLeast(0L))
+                                        setBooleanField(fadeControl, "isComputeTransitionJobExecuted", true)
+                                        syncTransitionsDuration(fadeControl, remainingUs)
+                                    }
+                                }
                             }
                         }
                         if (changed) {
@@ -520,11 +559,13 @@ internal class AutoTransitionIntegration(
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (param.throwable != null || !runtimeEnabled) return
                         if (!crossfadeInProgress) return  // 非 crossfade 期间保持原生曲线
-                        val durationMs = (activePlan?.durationSec ?: 8) * 1000L
+                        val durationMs = effectiveTransitionDurationMs
+                            .takeIf { it > 0L }
+                            ?: ((activePlan?.durationSec ?: 8) * 1000L).coerceAtLeast(1_200L)
                         val elapsed = android.os.SystemClock.elapsedRealtime() - crossfadeStartTimeMs
                         val progress = (elapsed.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-                        // 等功率淡入：sin²(progress * π/2)，从 0 平滑到 1
-                        val equalPower = Math.sin(progress * Math.PI / 2.0).let { it * it }.toFloat()
+                        // 真等功率振幅淡入：sin(progress * π/2)，与 cos(progress * π/2) / sqrt(1-p) 互补（sin²+cos²=1）
+                        val equalPower = kotlin.math.sin(progress * Math.PI / 2.0).toFloat()
                         param.result = equalPower
                     }
                 }, scope).let { if (it) { applied++; flog("calculateFadeInLevel hook OK（等功率曲线+时间进度）") } }
@@ -1207,6 +1248,39 @@ internal class AutoTransitionIntegration(
         info.javaClass.getField("startPositionUs").getLong(info)
     }.getOrNull()
 
+    private fun holderDurationUs(holder: Any?): Long? = runCatching {
+        if (holder == null) return null
+        val info = holder.javaClass.getField("info").get(holder) ?: return null
+        val dur = info.javaClass.getField("durationUs").getLong(info)
+        dur.takeIf { it > 0L && it != Long.MAX_VALUE }
+    }.getOrNull()
+
+    private fun holderPeriodTimeUs(holder: Any?, rendererPositionUs: Long): Long? = runCatching {
+        if (holder == null) return null
+        holder.javaClass.getMethod("toPeriodTime", Long::class.javaPrimitiveType)
+            .invoke(holder, rendererPositionUs) as? Long
+    }.getOrNull()
+
+    private fun fadePhaseName(fadeControl: Any?): String? = runCatching {
+        if (fadeControl == null) return null
+        val phase = fadeControl.javaClass.getDeclaredField("fadePhase").apply { isAccessible = true }.get(fadeControl)
+        (phase as? Enum<*>)?.name
+    }.getOrNull()
+
+    private fun setLongField(target: Any?, name: String, value: Long) {
+        if (target == null) return
+        runCatching {
+            target.javaClass.getDeclaredField(name).apply { isAccessible = true }.setLong(target, value)
+        }
+    }
+
+    private fun setBooleanField(target: Any?, name: String, value: Boolean) {
+        if (target == null) return
+        runCatching {
+            target.javaClass.getDeclaredField(name).apply { isAccessible = true }.setBoolean(target, value)
+        }
+    }
+
     private fun holderId(holder: Any?): String? = runCatching {
         if (holder == null) return null
         val mp = holder.javaClass.getField("mediaPeriod").get(holder)
@@ -1409,16 +1483,31 @@ internal class AutoTransitionIntegration(
         )
         transitionCurve = plan?.curve ?: FadeCurve.GENTLE
         val quick = plan?.mode == TransitionMode.QUICK_CUT
-        transitionDurationMs = ((plan?.durationSec ?: 0) * 1000L).coerceAtLeast(if (quick) 700L else 4000L)
-        // 真实增益控制：宿主只可靠地 hook 到 fadeIn；fadeOut 用同一个进度强制写，
-        // 每 40ms 写一次 fadeInLevel/fadeOutLevel，保证两路是互补曲线。
+        val plannedMs = ((plan?.durationSec ?: 0) * 1000L).coerceAtLeast(if (quick) 700L else 2_000L)
+        val outPosMs = actualPositionMs() ?: lastPositionMs
+        val outDurMs = holderDurationUs(outHolder)?.div(1000L) ?: lastDurationMs
+        val remOutMs = if (outDurMs > 0L && outPosMs >= 0L) (outDurMs - outPosMs) else -1L
+        val effectiveMs = if (remOutMs in 1_000L..60_000L) {
+            minOf(plannedMs, remOutMs).coerceAtLeast(1_200L)
+        } else {
+            plannedMs
+        }
+        effectiveTransitionDurationMs = effectiveMs
+        transitionDurationMs = effectiveMs
+        crossfadeStartTimeMs = transitionStartedMs
+        if (fadeControl != null) {
+            syncTransitionsDuration(fadeControl, effectiveMs * 1_000L)
+        }
+        // 真实增益控制：按实际剩余重叠时长 effectiveMs 驱动互补等功率曲线（sin / cos），
+        // 确保上一首结束前新歌平滑升至 100%，不再出现播完后低音量再突跳。
         val gain = object : Runnable {
             override fun run() {
                 if (!crossfadeInProgress) return
+                val dur = effectiveTransitionDurationMs.coerceAtLeast(1_000L)
                 val elapsed = android.os.SystemClock.elapsedRealtime() - transitionStartedMs
-                val progress = (elapsed.toFloat() / transitionDurationMs.toFloat()).coerceIn(0f, 1f)
-                val inLevel = curveValue(progress, transitionCurve)
-                val outLevel = Math.pow((1f - inLevel).toDouble(), (activePlan?.outgoingDuck ?: 1f).toDouble()).toFloat()
+                val progress = (elapsed.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                val inLevel = kotlin.math.sin(progress * Math.PI / 2.0).toFloat()
+                val outLevel = kotlin.math.cos(progress * Math.PI / 2.0).toFloat()
                 setFloatField(transitionFadeControl, "fadeInLevel", inLevel)
                 setFloatField(transitionFadeControl, "fadeOutLevel", outLevel)
                 coverHoldHandler.postDelayed(this, 40L)
@@ -1460,6 +1549,7 @@ internal class AutoTransitionIntegration(
         setFloatField(transitionFadeControl, "fadeOutLevel", 0f)
         transitionFadeControl = null
         transitionStartedMs = 0L
+        effectiveTransitionDurationMs = 0L
         introSkipApplied = false
     }
 

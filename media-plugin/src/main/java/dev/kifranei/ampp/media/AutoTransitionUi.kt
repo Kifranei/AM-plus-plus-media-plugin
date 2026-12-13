@@ -199,6 +199,7 @@ internal object AutoTransitionUi {
 
     /** Queue pages often exist before the 3-button row is laid out; retry until it is ready. */
     private fun scheduleInject(root: View, packageName: String, attempt: Int = 0) {
+        if (root.javaClass.simpleName == "ComposeView") return
         FileLogger.log("UI schedule attempt=$attempt root=${root.javaClass.simpleName} attached=${root.isAttachedToWindow}")
         android.util.Log.e("AMPP_UI", "schedule attempt=$attempt root=${root.javaClass.simpleName} attached=${root.isAttachedToWindow} marker=${root.findViewWithTag<View>(TAG_MARKER) != null}")
         main.postDelayed({
