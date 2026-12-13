@@ -23,7 +23,8 @@ import kotlin.math.roundToInt
 internal class IosPlayerMoreMenuView(private val activity: Activity, private val dark: Boolean,
     private val execute: (NativePlayerMenuEntry, View) -> Unit) : ScrollView(activity) {
     private val density = resources.displayMetrics.density
-    private val ink = if (dark) Color.WHITE else Color.rgb(28, 28, 30)
+    private var ink = if (dark) Color.WHITE else Color.rgb(28, 28, 30)
+    private var lastEntries: List<NativePlayerMenuEntry> = emptyList()
     private val content = LinearLayout(activity).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(10), dp(8), dp(10), dp(10))
@@ -46,7 +47,15 @@ internal class IosPlayerMoreMenuView(private val activity: Activity, private val
     }
 
     fun dp(value: Int) = (value * density).roundToInt()
+    fun setInk(color: Int) {
+        if (color == ink) return
+        ink = color
+        signature = emptyList()
+        if (lastEntries.isNotEmpty()) update(lastEntries)
+    }
+
     fun update(entries: List<NativePlayerMenuEntry>) {
+        lastEntries = entries
         val next = entries.map { it.signature }
         if (next == signature) return
         signature = next

@@ -38,6 +38,26 @@ internal class AutoTransitionIntegration(
     @Volatile private var introSkipApplied = false
     private var transitionFadeControl: Any? = null
     private var transitionStartedMs = 0L
+    @Volatile private var hostSuppressed = false
+    @Volatile private var ignoreHostEcho = false
+
+    companion object {
+        @Volatile private var instance: AutoTransitionIntegration? = null
+        /** 宿主 AM++ AutoMix 开关变化：true 时插件自动过渡立即让位。 */
+        fun onHostAutoMixChanged(enabled: Boolean) {
+            val inst = instance ?: return
+            if (inst.ignoreHostEcho) {
+                inst.ignoreHostEcho = false
+                return
+            }
+            inst.applyHostSuppression(enabled)
+        }
+        /** 设置页开关变化：同步插件运行态、队列按钮和宿主 AutoMix。 */
+        fun onSettingsChanged(enabled: Boolean) { instance?.applySettingsEnabled(enabled) }
+        // The settings switch mirrors the persisted plugin preference, not the temporary
+        // host-AutoMix suppression, so toggling host AutoMix must not flip the saved switch.
+        fun currentRuntimeEnabled(): Boolean? = instance?.let { it.enabled() }
+    }
     private var transitionModeName: String = "?"
     private var transitionPlannedSec: Int = 0
     private var transitionOutId: String? = null
@@ -102,6 +122,51 @@ internal class AutoTransitionIntegration(
     private val STATE_AUTOMATIC = 0
     private val STATE_OFF = 2
 
+    private fun applyHostSuppression(suppress: Boolean) {
+        hostSuppressed = suppress
+        PlayerArtworkRecovery.hostAutoMixActive = suppress
+        // Total auto-transition switch: host ON -> plugin OFF; host OFF -> plugin
+        // automatically takes over. The queue pill stays lit in both cases.
+        val next = !suppress
+        runtimeEnabled = next
+        runCatching {
+            val store = MediaSettingsStore(MediaRuntime.context.dataDirectory)
+            store.write(store.read().copy(autoTransition = next))
+        }
+        if (suppress) {
+            AutoTransitionUi.refreshEnabledState(true)
+            AutoTransitionProgressBar.setTransitionActive(false)
+            AutoMixEqualizer.stop()
+            coverHoldRunnable?.let { coverHoldHandler.removeCallbacks(it) }
+            coverOverlay?.let { overlay -> (overlay.parent as? android.view.ViewGroup)?.removeView(overlay) }
+            coverOverlay = null
+            coverOverlayView?.let { overlay -> (overlay.parent as? android.view.ViewGroup)?.removeView(overlay) }
+            coverOverlayView = null
+        } else {
+            AutoTransitionUi.refreshEnabledState(true)
+        }
+        // Turning host AutoMix off leaves Apple's crossfade state at OFF. Re-enable the
+        // automatic state when the plugin takes over, otherwise none of the transition
+        // hooks ever fire even though runtimeEnabled is true.
+        runCatching { applyCrossfadeState(next) }
+        FileLogger.log("AUTO_TRANSITION", "host AutoMix=$suppress -> plugin runtime=$next (total pill=true)")
+        flog("host AutoMix=${if (suppress) "ON -> plugin auto transition disabled" else "OFF -> restored=$next"}")
+    }
+
+    private fun applySettingsEnabled(next: Boolean) {
+        hostSuppressed = false
+        PlayerArtworkRecovery.hostAutoMixActive = false
+        runtimeEnabled = next
+        AutoTransitionUi.refreshEnabledState(next)
+        ignoreHostEcho = true
+        // Plugin and host AutoMix are mutually exclusive: enabling the plugin disables
+        // the host AutoMix, never enables both.
+        runCatching { HostAutoMix.setEnabled(MediaRuntime.context.application, false) }
+        main.postDelayed({ ignoreHostEcho = false }, 1_000L)
+        runCatching { applyCrossfadeState(next) }
+        flog("settings auto transition -> $next; host AutoMix synced")
+    }
+
     private fun flog(msg: String) {
         MediaRuntime.log("auto_transition: $msg")
         FileLogger.log(msg)
@@ -111,8 +176,21 @@ internal class AutoTransitionIntegration(
         val scope = PluginScope()
         try {
             var applied = 0
-            runtimeEnabled = enabled()
+            instance = this
+            hostSuppressed = HostAutoMix.isEnabled(MediaRuntime.context.application)
+            PlayerArtworkRecovery.hostAutoMixActive = hostSuppressed
+            runtimeEnabled = enabled() && !hostSuppressed
+            if (hostSuppressed) {
+                runCatching {
+                    val store = MediaSettingsStore(MediaRuntime.context.dataDirectory)
+                    store.write(store.read().copy(autoTransition = false))
+                }
+            }
             FileLogger.init(MediaRuntime.context.application)
+            runCatching {
+                val hostWatch = HostAutoMix.watch(MediaRuntime.context.application) { onHostAutoMixChanged(it) }
+                scope.onClose { hostWatch.close() }
+            }
 
             // 反射准备 setter 方法（参数都是 int）
             val exoCls = runCatching { loader.loadClass("com.apple.android.music.playback.player.ExoMediaPlayer") }.getOrNull()
@@ -127,11 +205,23 @@ internal class AutoTransitionIntegration(
             flog("setter state=${setCrossFadeStateMethod != null} duration=${setCrossFadeDurationMethod != null}")
 
             // ---- 0) UI 注入：队列页 AutoMix 按钮 ----
-            AutoTransitionUi.enabled = runtimeEnabled
+            // Queue button is the host AutoMix control. Plugin auto transition stays off
+            // whenever host AutoMix is used, so both animations never stack.
+            AutoTransitionUi.enabled = hostSuppressed || runtimeEnabled
             AutoTransitionUi.onToggle = { newState ->
-                runtimeEnabled = newState
-                applyCrossfadeState(newState)
-                flog("UI toggled -> $newState")
+                runtimeEnabled = false
+                ignoreHostEcho = true
+                runCatching {
+                    val store = MediaSettingsStore(MediaRuntime.context.dataDirectory)
+                    store.write(store.read().copy(autoTransition = false))
+                }.onFailure { FileLogger.log("QUEUE_UI", "persist auto_transition=false failed", it) }
+                HostAutoMix.setEnabled(MediaRuntime.context.application, newState)
+                main.postDelayed({ ignoreHostEcho = false }, 1_000L)
+                applyCrossfadeState(false)
+                AutoTransitionProgressBar.setTransitionActive(false)
+                AutoMixEqualizer.stop()
+                AutoTransitionUi.refreshEnabledState(newState)
+                flog("UI total auto transition -> $newState (host=$newState plugin=false)")
             }
             val uiInstalled = AutoTransitionUi.install(scope, MediaRuntime.context.application, build.packageName)
             if (uiInstalled) applied++
@@ -181,7 +271,12 @@ internal class AutoTransitionIntegration(
                     if (m != null && MediaRuntime.observeMethod(m, object : PluginMethodHook() {
                         override fun afterHookedMethod(param: MethodHookParam) {
                             if (param.throwable != null) return
+                            val firstCapture = exoMediaPlayer == null
                             exoMediaPlayer = param.thisObject
+                            // Capture happens after a plugin reload with an already-created
+                            // player. Apply AUTOMATIC here too, otherwise the new instance
+                            // keeps whatever OFF state the host left.
+                            if (firstCapture && runtimeEnabled) applyCrossfadeState(true)
                             val value = (param.result as? Long) ?: return
                             if (methodName == "getCurrentPosition") lastPositionMs = value else lastDurationMs = value
                         }
@@ -580,6 +675,21 @@ internal class AutoTransitionIntegration(
             if (animate() && !imageId.isNullOrBlank() && MediaRuntime.observeMethod(setImageDrawable, object : PluginMethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     if (param.throwable != null) return
+                    // Host AutoMix enabled: never rewrite the host cover animation. The one
+                    // exception is the host's white placeholder during a gap: keeping the
+                    // previous drawable avoids a 1-second white card on manual skips.
+                    if (!runtimeEnabled) {
+                        val view = param.thisObject as? android.widget.ImageView ?: return
+                        val targetId = view.resources.getIdentifier(imageId, "id", build.packageName)
+                        if (view.id == targetId && view.drawable != null) {
+                            val incoming = param.args[0] as? android.graphics.drawable.Drawable
+                            if (incoming == null || isBlankArtwork(incoming)) {
+                                param.result = null
+                                flog("cover: host blank placeholder kept previous cover")
+                            }
+                        }
+                        return
+                    }
                     try {
                         val view = param.thisObject as? android.widget.ImageView ?: return
                         val targetId = view.resources.getIdentifier(imageId, "id", build.packageName)
@@ -630,10 +740,11 @@ internal class AutoTransitionIntegration(
                                 flog("cover: 白屏占位，使用底栏封面缓存直接显示 ${bmp.width}x${bmp.height} song=$song alpha=${view.alpha}")
                                 return
                                 }
-                                // 没有缓存时也不能让白色/空占位落到界面上，
-                                // 否则切歌开始前会闪一帧白图（录屏逐帧确认）。
+                                // Keep the old cover during the host's blank placeholder.
+                                // It is also the "outgoing" image needed by the plugin's
+                                // cover dissolve when the real incoming drawable arrives.
                                 param.result = null
-                                flog("cover: 白屏占位无缓存，保持旧封面")
+                                flog("cover: 白屏占位无缓存，保持旧封面等待溶解")
                                 return
                             }
                         }
@@ -1743,25 +1854,6 @@ private class DjLowPassSweep {
         }
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 

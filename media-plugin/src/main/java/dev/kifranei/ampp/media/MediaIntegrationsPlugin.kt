@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** SDK v1 entry; registration, resources and configuration belong to this ZIP. */
 /** Shown in diagnostics; kept in sync with media-plugin/plugin.json by PluginProfileSelectionTest. */
-internal const val PLUGIN_BUILD = "1.4.0/22"
+internal const val PLUGIN_BUILD = "1.9.31/103"
 
 class MediaIntegrationsPlugin : AmppPlugin() {
     private lateinit var runtime: PluginContext
@@ -26,6 +26,9 @@ class MediaIntegrationsPlugin : AmppPlugin() {
     override fun onLoad(context: PluginContext) {
         runtime = context
         MediaRuntime.context = context
+        FileLogger.setHostVersion("${context.hostVersionName}/${context.hostVersionCode}")
+        FileLogger.init(context.application)
+        FileLogger.log("STARTUP", "onLoad begin host=${context.hostVersionName}/${context.hostVersionCode} plugin=$PLUGIN_BUILD")
         val hostBuild = "${context.hostVersionName}/${context.hostVersionCode}"
         runCatching { PluginProfiles.load(context) }.onFailure {
             runCatching { MediaDiag.start(context.dataDirectory, hostBuild, "none", PLUGIN_BUILD) }
@@ -49,7 +52,12 @@ class MediaIntegrationsPlugin : AmppPlugin() {
     }
     override fun onStart() {
         check(Looper.myLooper() == Looper.getMainLooper())
+        FileLogger.log("STARTUP", "onStart begin")
         val app = runtime.application
+        runCatching {
+            val diag = ArtworkAspectDiag.install(runtime)
+            runtime.onClose { runCatching { diag.close() } }
+        }
         val loader = runtime.hostClassLoader
         val build = TargetBuild(runtime.hostPackageName, runtime.hostVersionName, runtime.hostVersionCode)
         val text = MediaSettingsText.forLanguage(app.resources.configuration.locales[0].language)
@@ -61,6 +69,7 @@ class MediaIntegrationsPlugin : AmppPlugin() {
         }, "AM media plugin self-check").apply { isDaemon = true }.start()
         fun install(name: String, enabled: Boolean, claim: String, action: () -> TargetCapabilityInstall) {
             if (!enabled) { status += "$name: ${text.disabled}"; return }
+            FileLogger.log("INSTALL", "begin $name")
             MediaDiag.capability = name
             try {
                 runCatching {
@@ -68,12 +77,12 @@ class MediaIntegrationsPlugin : AmppPlugin() {
                     val result = try { action() } catch (error: Throwable) { resource.close(); throw error }
                     if (result is TargetCapabilityInstall.Unsupported) resource.close()
                     status += "$name: ${result.message}"
-                    runtime.log("$name: ${result.message}", null)
+                    MediaRuntime.log("$name: ${result.message}", null)
                     MediaDiag.event("capability", "$name -> ${if (result is TargetCapabilityInstall.Active) "ACTIVE" else "UNSUPPORTED"}: ${result.message}", key = null)
                 }.onFailure {
                     // Fail open: one capability's install failure never stops the others or the host.
                     status += "$name: ${it.message ?: text.startupFailed}"
-                    runtime.log("$name startup failed", it)
+                    MediaRuntime.log("$name startup failed", it)
                     MediaDiag.event("capability", "$name -> FAILED (skipped, host unchanged)", it, key = null)
                 }
             } finally { MediaDiag.capability = null }
@@ -132,7 +141,7 @@ class MediaIntegrationsPlugin : AmppPlugin() {
         // OPlus ROMs (ColorOS / realme UI / OxygenOS) ship a larger default DPI that breaks the volume bar.
         if (configured.volumeBar && OplusRomDetector.current) {
             status += "${text.volumeBar}: ${text.volumeBarOplusUnsupported}"
-            runtime.log("${text.volumeBar}: force-disabled on OPlus ROM", null)
+            MediaRuntime.log("${text.volumeBar}: force-disabled on OPlus ROM", null)
         } else install(text.volumeBar, configured.volumeBar && PluginProfiles.supports("volumeBar"), "shared:applemusic-player-volume") {
             PlayerVolumeIntegration(build).install()
         }
@@ -150,8 +159,9 @@ class MediaIntegrationsPlugin : AmppPlugin() {
         runCatching {
             FileLogger.init(app)
         }
+        FileLogger.log("STARTUP", "onStart end")
     }
-    override fun onStop() { runtime.log("Media plugin stopped; registered callbacks and provider released", null) }
+    override fun onStop() { MediaRuntime.log("Media plugin stopped; registered callbacks and provider released", null) }
 
     override fun createSettings(context: Context): PluginSettingsSession {
         // v2 host chrome: title and scroll contract are provided by the host page.
@@ -166,15 +176,19 @@ class MediaIntegrationsPlugin : AmppPlugin() {
         val text = MediaSettingsText.forLanguage(context.resources.configuration.locales[0].language)
         val initial = store.read()
         fun persist(next: MediaSettings) {
+            val previousAutoTransition = store.read().autoTransition
             writer.execute {
                 val result = runCatching { store.write(next) }
                 Handler(Looper.getMainLooper()).post {
                     if (closed.get()) return@post
                     result.onSuccess {
+                        if (next.autoTransition != previousAutoTransition) {
+                            AutoTransitionIntegration.onSettingsChanged(next.autoTransition)
+                        }
                         Toast.makeText(context, text.saved, Toast.LENGTH_SHORT).show()
                     }.onFailure {
                         Toast.makeText(context, text.saveFailed, Toast.LENGTH_SHORT).show()
-                        runtime.log("Plugin settings write failed", it)
+                        MediaRuntime.log("Plugin settings write failed", it)
                     }
                 }
             }

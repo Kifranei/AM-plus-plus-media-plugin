@@ -44,7 +44,7 @@ internal class PlayerMoreMenuIntegration(private val build: TargetBuild, private
             try { dialog.show() } finally { bypass.remove() }
         }
         try {
-            check(MediaRuntime.observeMethod(create, object : PluginMethodHook() {
+            val createHooked = MediaRuntime.hookMethod(create, object : PluginMethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (param.throwable != null) return
                     val owner = param.thisObject ?: return
@@ -55,11 +55,16 @@ internal class PlayerMoreMenuIntegration(private val build: TargetBuild, private
                     // native opaque sheet. Dialog.show still validates listId and
                     // coordinatorId before replacing anything, so unrelated sheets
                     // (share lyrics, quality, sleep) keep their native behavior.
-                    if (controller.get(owner) == null) return
+                    // 1631: the player sheet may be created by a queue/track owner whose
+                    // controller field is null. Dialog.show still validates listId and
+                    // coordinatorId, so record every action-sheet dialog here.
                     val dialog = param.result as? Dialog ?: return
-                    if (dialogType.isInstance(dialog)) owners[owner] = dialog
+                    owners[owner] = dialog
+                    android.util.Log.e("AMPP_UI", "more-dialog-create owner=${owner.javaClass.simpleName} dialog=${dialog.javaClass.simpleName}")
                 }
-            }, scope))
+            }, scope)
+            check(createHooked) { "more-dialog-create hook failed" }
+            android.util.Log.e("AMPP_UI", "more-dialog-create hook=$createHooked")
             check(MediaRuntime.hookMethod(Dialog::class.java.getDeclaredMethod("show"), object : PluginMethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     val dialog = param.thisObject as? Dialog ?: return
@@ -272,6 +277,7 @@ internal class PlayerMoreMenuIntegration(private val build: TargetBuild, private
                 MediaRuntime.log("player_more_glass: fixed bounds=$target viewport=${root.width}x${root.height} density=${root.resources.displayMetrics.density} safe=$safe")
             }
             backdrop.refreshPosition()
+            SurfaceContrast.sampleCard(activity, card) { ink -> menu.setInk(ink) }
         }
         override fun close() = cleanup.close()
     }

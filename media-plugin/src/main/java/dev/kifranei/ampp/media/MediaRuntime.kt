@@ -16,7 +16,11 @@ internal object MediaRuntime {
     var modulePackageName: String = "dev.amenhancer.module"
         private set
 
-    fun log(message: String, error: Throwable? = null) = context.log(message, error)
+    fun log(message: String, error: Throwable? = null) {
+        if (!FileLogger.shouldLog(if (error == null) "INFO" else "ERROR", "RUNTIME", message)) return
+        FileLogger.log("RUNTIME", message, error)
+        context.log(message, error)
+    }
     /** A callback failing this many times is unregistered; only that hook stops, the host method runs natively. */
     const val MAX_CALLBACK_FAILURES = 3
 
@@ -109,10 +113,12 @@ internal class CallbackGuard(private val member: Executable, private val capabil
     }
     fun failed(after: Boolean, error: Throwable) {
         val count = failures.incrementAndGet()
+        FileLogger.log("HOOK", "$label phase=${if (after) "after" else "before"} count=$count", error)
         MediaDiag.event("hook-failed", "$label phase=${if (after) "after" else "before"} count=$count; host call left unchanged", error,
             key = "hook-failed|$label")
         if (count >= MediaRuntime.MAX_CALLBACK_FAILURES && !disabled) {
             disabled = true
+            FileLogger.log("HOOK", "$label disabled after $count failures")
             runCatching { registration?.close() }
             MediaDiag.event("hook-disabled", "$label disabled after $count failures; other hooks keep running", key = null)
         }

@@ -380,20 +380,21 @@ internal class ContentDownloadsIntegration(
         private var lastLayoutLookup = 0L
         private var nativeTitle: TextView? = null
         private var lastGlyphs: ContentDownloadBounds? = null
-        private val hold = ContentDownloadPlacementHold(if (kind == ContentDownloadPageKind.ALBUM) CONTENT_DOWNLOAD_HOLD_WHILE_PAGE_LIVE else CONTENT_DOWNLOAD_ANCHOR_GRACE_MS)
+        // 1631 artist pages lose their Compose title semantics while scrolling; keep the
+        // last verified placement for the lifetime of the page instead of flashing away.
+        private val hold = ContentDownloadPlacementHold(CONTENT_DOWNLOAD_HOLD_WHILE_PAGE_LIVE)
         private var dialog: WeakReference<AlertDialog>? = null
         var pageId = ""
             private set
         private var pageTitle = ""
         private var lastStateLog = ""
         private var removed = false
+        private var host: ViewGroup? = null
         private val position = IntArray(2)
         private val button = ImageButton(root.context).apply {
-            val attributes = root.context.obtainStyledAttributes(intArrayOf(android.R.attr.textColorPrimary))
-            val foreground = try { attributes.getColor(0, Color.GRAY) } finally { attributes.recycle() }
-            setImageDrawable(ContentDownloadIcon(foreground))
+            setImageDrawable(ContentDownloadIcon(Color.WHITE))
             background = RippleDrawable(ColorStateList.valueOf(Color.argb(48, 128, 128, 128)), null,
-                GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE) })
+                GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.argb(120, 0, 0, 0)) })
             elevation = 0f; visibility = View.GONE
             contentDescription = ContentDownloadUi.download(application.resources.configuration.locales[0].language)
             setOnClickListener {
@@ -407,7 +408,10 @@ internal class ContentDownloadsIntegration(
         }
 
         fun attach() {
-            root.addView(button, ViewGroup.LayoutParams(dp(40), dp(40)))
+            // Keep the button on the window decor: 1631 artist headers scroll and clip
+            // their own child views, which made an anchored child disappear mid-scroll.
+            host = (root.rootView as? ViewGroup)?.takeIf { it !== root } ?: root
+            host?.addView(button, ViewGroup.LayoutParams(dp(40), dp(40)))
             root.viewTreeObserver.addOnPreDrawListener(draw)
             root.addOnLayoutChangeListener(layout)
             refreshMetadata()
@@ -468,6 +472,39 @@ internal class ContentDownloadsIntegration(
             MediaRuntime.log("content_download: album fallback title=${best.first}")
         }
 
+        private fun activityOf(context: android.content.Context): Activity? {
+            var c: android.content.Context? = context
+            while (c != null) {
+                if (c is Activity) return c
+                c = (c as? android.content.ContextWrapper)?.baseContext
+            }
+            return null
+        }
+
+        private fun adaptDownloadInk() {
+            if (kind == ContentDownloadPageKind.ALBUM) {
+                // Album headers expose a native title TextView. Use its actual text ink as
+                // the guaranteed baseline; PixelCopy can fail on some OEM windows.
+                findAlbumTitleView(root, pageTitle)?.let { title ->
+                    val ink = title.currentTextColor
+                    button.setImageDrawable(ContentDownloadIcon(ink))
+                    button.background = RippleDrawable(
+                        ColorStateList.valueOf(Color.argb(48, 128, 128, 128)), null,
+                        GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(SurfaceContrast.pillFor(ink))
+                        },
+                    )
+                }
+            }
+            val activity = activityOf(root.context) ?: return
+            SurfaceContrast.sampleBehind(activity, button) { ink ->
+                button.setImageDrawable(ContentDownloadIcon(ink))
+                button.background = RippleDrawable(ColorStateList.valueOf(Color.argb(48, 128, 128, 128)), null,
+                    GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(SurfaceContrast.pillFor(ink)) })
+            }
+        }
+
         private fun updatePosition() {
             if (removed || closed || root.width <= 0 || root.height <= 0) return
             val now = SystemClock.uptimeMillis()
@@ -484,6 +521,14 @@ internal class ContentDownloadsIntegration(
                 if (nativeTitle?.isAttachedToWindow != true) nativeTitle = root.findViewById<TextView>(albumTitleId)
                 nativeTitle?.takeIf { contentDownloadTitleMatch(it.text.toString(), pageTitle) > 0 }
                     ?.let { textViewGlyphBounds(it, position) }
+            } else if (kind == ContentDownloadPageKind.ARTIST) {
+                // 1631 artist pages use the native collection_header_title TextView; the
+                // Compose semantics tree has no Text property on this page.
+                val artistTitleId = root.resources.getIdentifier("collection_header_title", "id", build.packageName)
+                val titleView = root.findViewById<TextView>(artistTitleId)
+                    ?.takeIf { contentDownloadTitleMatch(it.text.toString(), pageTitle) > 0 }
+                    ?: findAlbumTitleView(root, pageTitle)
+                titleView?.let { textViewGlyphBounds(it, position) }
             } else null
             anchor.unadjusted = null
             val glyphs = nativeGlyphs ?: run {
@@ -528,17 +573,27 @@ internal class ContentDownloadsIntegration(
                     button.visibility = View.GONE; return
                 }
             }
+            adaptDownloadInk()
             if (lastStateLog != "${pageId}|${pageTitle}|${shown.left},${shown.top}") {
                 lastStateLog = "${pageId}|${pageTitle}|${shown.left},${shown.top}"
                 FileLogger.log("content_download: show kind=$kind page=$pageId title=$pageTitle at=${shown.left},${shown.top} size=${root.width}x${root.height}")
             }
             button.visibility = View.VISIBLE
+            button.bringToFront()
+            button.translationZ = 100f
             val placement: ContentDownloadButtonPlacement = shown
             val params = button.layoutParams as ViewGroup.LayoutParams
             if (params.width != placement.size || params.height != placement.size) {
                 params.width = placement.size; params.height = placement.size; button.layoutParams = params
             }
-            button.translationX = placement.left.toFloat(); button.translationY = placement.top.toFloat()
+            var offsetX = 0; var offsetY = 0
+            val h = host
+            if (h != null && h !== root) {
+                val rootLoc = IntArray(2); root.getLocationOnScreen(rootLoc)
+                val hostLoc = IntArray(2); h.getLocationOnScreen(hostLoc)
+                offsetX = rootLoc[0] - hostLoc[0]; offsetY = rootLoc[1] - hostLoc[1]
+            }
+            button.translationX = (placement.left + offsetX).toFloat(); button.translationY = (placement.top + offsetY).toFloat()
             button.setPadding(placement.iconLeft, placement.iconTop, placement.size - placement.iconLeft - placement.iconSize,
                 placement.size - placement.iconTop - placement.iconSize)
         }
@@ -561,7 +616,7 @@ internal class ContentDownloadsIntegration(
             if (root.viewTreeObserver.isAlive) root.viewTreeObserver.removeOnPreDrawListener(draw)
             root.removeOnLayoutChangeListener(layout)
             button.setOnClickListener(null)
-            root.removeView(button); dialog?.get()?.dismiss(); dialog = null
+            host?.removeView(button); dialog?.get()?.dismiss(); dialog = null
             nativeTitle = null; anchor.clear(); entityRef = null; lastGlyphs = null
             artistEntry.clear(); artistAnchor.clear()
         }
@@ -743,6 +798,7 @@ internal class ContentDownloadComposeAnchor(private val contracts: ContentDownlo
                 val current = nodes.removeFirst()
                 if (!seen.add(current)) continue
                 val properties = semanticsProperties(current)
+                if (nodeTotal <= 12) MediaRuntime.log("anchor_probe node=$nodeTotal cls=${current.javaClass.name} props=${properties.keys} text=${properties["Text"]?.javaClass?.name}")
                 val text = properties["Text"] as? List<*>
                 val plain = text?.joinToString("") { element -> contracts.call("content-download-annotated-text", element) as? String ?: (element as? String).orEmpty() }
                 val match = if (plain != null) contentDownloadTitleMatch(plain, title) else 0
@@ -812,12 +868,22 @@ internal class ContentDownloadComposeAnchor(private val contracts: ContentDownlo
     }
 
     internal fun semanticsProperties(node: Any): Map<String, Any?> {
-        val config = contracts.call("content-download-semantics-config", node) as? Iterable<*> ?: return emptyMap()
+        val rawConfig = contracts.call("content-download-semantics-config", node) ?: return emptyMap()
+        // 1631's zzi exposes iterator() but is not a java.lang.Iterable; wrap it by reflection.
+        val config: Iterable<*> = rawConfig as? Iterable<*> ?: runCatching {
+            Iterable { rawConfig.javaClass.getMethod("iterator").invoke(rawConfig) as Iterator<*> }
+        }.getOrNull() ?: return emptyMap()
         val result = LinkedHashMap<String, Any?>()
         config.take(64).forEach { item ->
-            val entry = item as? Map.Entry<*, *> ?: return@forEach
-            val name = contracts.field("content-download-semantics-key-name", entry.key) as? String ?: return@forEach
-            if (name in setOf("Text", "Heading", "GetTextLayoutResult", "ContentDescription")) result[name] = entry.value
+            val entry = item as? Map.Entry<*, *>
+            val key = entry?.key ?: item
+            val directName = contracts.field("content-download-semantics-key-name", key) as? String
+            if (result.isEmpty() && directName == null) MediaRuntime.log("semantics_key_probe item=${item?.javaClass?.name} key=${key?.javaClass?.name} entry=${entry != null}")
+            val name = directName ?: return@forEach
+            if (name in setOf("Text", "Heading", "GetTextLayoutResult", "ContentDescription")) {
+                // 1631's zzi iterates keys (v0j) and exposes values through f(key), not Map.Entry.
+                result[name] = entry?.value ?: contracts.call("content-download-semantics-get", config, key)
+            }
         }
         return result
     }

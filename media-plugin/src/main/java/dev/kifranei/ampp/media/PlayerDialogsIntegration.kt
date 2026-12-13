@@ -167,6 +167,7 @@ internal class PlayerDialogsIntegration(private val build: TargetBuild, private 
         // Live PixelCopy like More menu / audio-quality: blur tracks the player behind the popup.
         private val backdrop = DialogWindowBackdrop(activity, glass, live = true)
         private var mounted = false
+        private var currentInk = Color.WHITE
         private var tree: ViewTreeObserver? = null
         private val position = IntArray(2)
         private val preDraw = ViewTreeObserver.OnPreDrawListener { layout(); backdrop.refreshPosition(); true }
@@ -197,13 +198,32 @@ internal class PlayerDialogsIntegration(private val build: TargetBuild, private 
                 window.setBackgroundDrawable(background); window.attributes = attributes
             },
         )
+        private val inkState = androidx.compose.runtime.mutableStateOf(androidx.compose.ui.graphics.Color.White)
         init {
             glass.content {
-                if (list == null) GlassDeleteConfirmation(backdrop, title, message, actions)
+                if (list == null) GlassDeleteConfirmation(backdrop, title, message, actions, inkState.value)
                 else GlassPlayerDialogMaterial(backdrop)
             }
             card.addView(glass, FrameLayout.LayoutParams(-1, -1))
             root.addView(card, FrameLayout.LayoutParams(1, 1))
+            card.post {
+                SurfaceContrast.sampleCard(activity, card) { ink ->
+                    currentInk = ink
+                    inkState.value = androidx.compose.ui.graphics.Color(ink)
+                    applyInk(ink)
+                }
+            }
+        }
+
+        private fun applyInk(ink: Int) {
+            fun walk(v: View) {
+                when (v) {
+                    is TextView -> v.setTextColor(ink)
+                    is ImageView -> v.imageTintList = ColorStateList.valueOf(ink)
+                }
+                if (v is ViewGroup && v !== glass) for (i in 0 until v.childCount) walk(v.getChildAt(i))
+            }
+            list?.let { walk(it) }
         }
         fun capture(ready: (Boolean) -> Unit) = backdrop.capture(ready)
         fun mount() {
@@ -268,7 +288,7 @@ internal class PlayerDialogsIntegration(private val build: TargetBuild, private 
                 is TextView -> {
                     val color = view.textColors; val gravity = view.gravity; val width = view.layoutParams.width
                     styled[view] = { view.setTextColor(color); view.gravity = gravity; view.layoutParams.width = width }
-                    view.setTextColor(Color.WHITE)
+                    view.setTextColor(currentInk)
                     if (view.id == sleepTitleId) {
                         view.gravity = Gravity.CENTER
                         view.layoutParams = view.layoutParams.apply { this.width = ViewGroup.LayoutParams.MATCH_PARENT }
@@ -277,7 +297,7 @@ internal class PlayerDialogsIntegration(private val build: TargetBuild, private 
                 is ImageView -> {
                     val tint = view.imageTintList
                     styled[view] = { view.imageTintList = tint }
-                    view.imageTintList = ColorStateList.valueOf(Color.WHITE)
+                    view.imageTintList = ColorStateList.valueOf(currentInk)
                 }
                 else -> if (view.background is ColorDrawable) {
                     val background = view.background

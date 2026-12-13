@@ -66,8 +66,10 @@ internal class AudioQualityGlassFeature {
         val attributes = android.view.WindowManager.LayoutParams().apply { copyFrom(window.attributes) }
         val background = window.decorView.background
         val settingsLabel = surface.settingsLabel.toString()
+        val inkState = androidx.compose.runtime.mutableStateOf(androidx.compose.ui.graphics.Color.White)
         glass.content { GlassAudioQualityCard(backdrop, surface.badge, surface.title.toString(), surface.encoding.toString(),
-            surface.source.toString(), settingsLabel, surface.doneLabel.toString(), surface.openSettings, surface.done) }
+            surface.source.toString(), settingsLabel, surface.doneLabel.toString(), surface.openSettings, surface.done, inkState.value) }
+        glass.post { SurfaceContrast.sampleCard(activity, glass) { ink -> inkState.value = androidx.compose.ui.graphics.Color(ink) } }
         fun restore() {
             nativeContent.removeAllViews()
             nativeChildren.forEach { child -> (child.parent as? ViewGroup)?.removeView(child); nativeContent.addView(child) }

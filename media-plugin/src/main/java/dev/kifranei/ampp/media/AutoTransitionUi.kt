@@ -33,22 +33,58 @@ import android.widget.TextView
 internal object AutoTransitionUi {
     private const val TAG_MARKER = "ampp_automix_button"
     private val main = Handler(Looper.getMainLooper())
+    private var pollDecor: java.lang.ref.WeakReference<View>? = null
+    private var pollPackage: String? = null
+    private var lastPill = java.lang.ref.WeakReference<View>(null)
+    private val pollRunnable = object : Runnable {
+        override fun run() {
+            val decor = pollDecor?.get() ?: return
+            val pkg = pollPackage ?: return
+            if (enabled && decor.findViewWithTag<View>(TAG_MARKER) == null) {
+                runCatching { injectButton(decor, pkg) }
+            }
+            main.postDelayed(this, 700L)
+        }
+    }
     @Volatile var enabled = false
     var onToggle: ((Boolean) -> Unit)? = null
+
+    /** Reflect a setting/host change into an already injected pill without waiting for a repaint. */
+    fun refreshEnabledState(value: Boolean) {
+        enabled = value
+        val pill = lastPill.get() ?: return
+        (pill as? AutoMixPillView)?.active = value
+    }
 
     fun install(scope: PluginScope, context: Context, packageName: String): Boolean {
         android.util.Log.e("AMPP_UI", "install begin")
         return try {
-            val fragmentCls = Class.forName("com.apple.android.music.player.fragment.NewPlayerQueueViewFragment", false, context.classLoader)
+            android.util.Log.e("AMPP_UI", "step class load")
+            val fragmentCls = Class.forName("com.apple.android.music.player.fragment.NewPlayerQueueViewFragment", false, MediaRuntime.context.hostClassLoader)
+            android.util.Log.e("AMPP_UI", "step class ok")
             val onViewCreated = fragmentCls.getMethod("onViewCreated", View::class.java, Bundle::class.java)
-            MediaRuntime.observeMethod(onViewCreated, object : PluginMethodHook() {
+            android.util.Log.e("AMPP_UI", "step method ok")
+            val hooked = MediaRuntime.observeMethod(onViewCreated, object : PluginMethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (param.throwable != null) return
                     val view = param.args[0] as? View ?: return
-                    android.util.Log.e("AMPP_UI", "fragment onViewCreated view=${view.javaClass.simpleName}")
+                    android.util.Log.e("AMPP_UI", "fragment onViewCreated view=${view.javaClass.simpleName} active=${scope.isActive}")
                     scheduleInject(view, packageName)
                 }
             }, scope)
+            android.util.Log.e("AMPP_UI", "step onViewCreated hook=$hooked")
+            runCatching {
+                val create = fragmentCls.getMethod("onCreateView", android.view.LayoutInflater::class.java, ViewGroup::class.java, Bundle::class.java)
+                val createHooked = MediaRuntime.observeMethod(create, object : PluginMethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (param.throwable != null) return
+                        val root = param.result as? View ?: return
+                        android.util.Log.e("AMPP_UI", "fragment onCreateView ${root.javaClass.simpleName}")
+                        scheduleInject(root, packageName)
+                    }
+                }, scope)
+                android.util.Log.e("AMPP_UI", "step onCreateView hook=$createHooked")
+            }.onFailure { android.util.Log.e("AMPP_UI", "onCreateView hook failed", it) }
             // Queue fragment resume fires every time the queue is shown again,
             // including cases where onViewCreated had no laid-out row yet.
             runCatching {
@@ -63,7 +99,7 @@ internal object AutoTransitionUi {
                 }, scope)
             }
             runCatching {
-                val playerCls = Class.forName("com.apple.android.music.player.fragment.PlayerMainFragment", false, context.classLoader)
+                val playerCls = Class.forName("com.apple.android.music.player.fragment.PlayerMainFragment", false, MediaRuntime.context.hostClassLoader)
                 val create = playerCls.getMethod("onCreateView", android.view.LayoutInflater::class.java, ViewGroup::class.java, Bundle::class.java)
                 MediaRuntime.observeMethod(create, object : PluginMethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
@@ -73,16 +109,35 @@ internal object AutoTransitionUi {
                     }
                 }, scope)
             }
+            // Phase-1 diagnostic: fragment lifecycle callbacks, logged independently of the
+            // Activity fallback so we can tell whether Vector sees Fragment hooks at all.
+            runCatching {
+                val onStart = fragmentCls.getMethod("onStart")
+                val startHooked = MediaRuntime.observeMethod(onStart, object : PluginMethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        android.util.Log.e("AMPP_UI", "fragment onStart fired active=${scope.isActive}")
+                        val view = runCatching {
+                            param.thisObject.javaClass.getMethod("getView").invoke(param.thisObject) as? View
+                        }.getOrNull() ?: return
+                        scheduleInject(view, packageName)
+                    }
+                }, scope)
+                android.util.Log.e("AMPP_UI", "step onStart hook=$startHooked")
+            }.onFailure { android.util.Log.e("AMPP_UI", "onStart hook failed", it) }
             // Fallback: resume hook re-scans the decor view, so the button appears
             // even when onViewCreated ran before the native row was laid out.
             runCatching {
-                val activityCls = Class.forName("android.app.Activity", false, context.classLoader)
-                val onResume = activityCls.getMethod("onResume")
-                MediaRuntime.observeMethod(onResume, object : PluginMethodHook() {
+                val onResume = android.app.Activity::class.java.getDeclaredMethod("onResume")
+                val activityHooked = MediaRuntime.hookMethod(onResume, object : PluginMethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) { android.util.Log.e("AMPP_UI", "activity beforeResume=${param.thisObject?.javaClass?.simpleName}") }
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val activity = param.thisObject as? android.app.Activity ?: return
                         if (activity.packageName != packageName) return
                         android.util.Log.e("AMPP_UI", "activity onResume ${activity.javaClass.simpleName}")
+                        pollDecor = java.lang.ref.WeakReference(activity.window.decorView)
+                        pollPackage = packageName
+                        main.removeCallbacks(pollRunnable)
+                        main.postDelayed(pollRunnable, 500L)
                         listOf(350L, 900L, 1800L, 3000L).forEach { delay ->
                             main.postDelayed({
                                 runCatching { injectButton(activity.window.decorView, packageName) }
@@ -90,9 +145,13 @@ internal object AutoTransitionUi {
                         }
                     }
                 }, scope)
+                android.util.Log.e("AMPP_UI", "step activity resume hook=$activityHooked")
             }
+            scope.onClose { main.removeCallbacks(pollRunnable); pollDecor = null; pollPackage = null }
+            android.util.Log.e("AMPP_UI", "install end")
             true
         } catch (e: Throwable) {
+            android.util.Log.e("AMPP_UI", "install failed: ${e.javaClass.simpleName}: ${e.message}", e)
             FileLogger.log("UI install failed: ${e}")
             false
         }
@@ -141,22 +200,43 @@ internal object AutoTransitionUi {
     /** Queue pages often exist before the 3-button row is laid out; retry until it is ready. */
     private fun scheduleInject(root: View, packageName: String, attempt: Int = 0) {
         FileLogger.log("UI schedule attempt=$attempt root=${root.javaClass.simpleName} attached=${root.isAttachedToWindow}")
-        android.util.Log.e("AMPP_UI", "schedule attempt=$attempt attached=${root.isAttachedToWindow} marker=${root.findViewWithTag<View>(TAG_MARKER) != null}")
+        android.util.Log.e("AMPP_UI", "schedule attempt=$attempt root=${root.javaClass.simpleName} attached=${root.isAttachedToWindow} marker=${root.findViewWithTag<View>(TAG_MARKER) != null}")
         main.postDelayed({
-            val already = root.findViewWithTag<View>(TAG_MARKER) != null
-            val injected = if (already) true else injectButton(root, packageName)
-            android.util.Log.e("AMPP_UI", "attempt=$attempt already=$already injected=$injected")
-            if (!already && !injected && attempt < 50) {
+            val scanRoot = root.rootView ?: root
+            val rowId = scanRoot.resources.getIdentifier("player_action_buttons", "id", packageName)
+            val row = if (rowId != 0) scanRoot.findViewById<ViewGroup>(rowId) else null
+            val marker = scanRoot.findViewWithTag<View>(TAG_MARKER)
+            // A marker on a detached old queue view must not suppress injection into the
+            // current queue row. Only accept the marker when it is inside that exact row.
+            val current = marker != null && row != null && marker.parent === row
+            if (marker != null && !current) removeInjectedButtons(scanRoot)
+            val injected = if (current) true else injectButton(scanRoot, packageName)
+            android.util.Log.e("AMPP_UI", "attempt=$attempt current=$current injected=$injected")
+            if (!current && !injected && attempt < 50) {
                 scheduleInject(root, packageName, attempt + 1)
             }
         }, if (attempt == 0) 0L else 120L)
     }
 
-    private fun injectButton(root: View, packageName: String): Boolean {
-        // 清除所有旧版本残留按钮（可能有多个）
-        root.findViewWithTag<View>(TAG_MARKER)?.let { (it.parent as? ViewGroup)?.removeView(it) }
+    /** Remove every stale pill, including duplicates left behind by a recreated queue page. */
+    private fun removeInjectedButtons(root: View): Boolean {
+        var removed = false
+        fun walk(view: View) {
+            if (view.tag == TAG_MARKER) {
+                (view.parent as? ViewGroup)?.removeView(view)
+                removed = true
+                return
+            }
+            if (view is ViewGroup) for (index in 0 until view.childCount) walk(view.getChildAt(index))
+        }
+        walk(root)
+        return removed
+    }
 
-        if (root.findViewWithTag<View>(TAG_MARKER) != null) return true
+    private fun injectButton(root: View, packageName: String): Boolean {
+        // Clear every old pill. A single findViewWithTag left duplicates behind when the
+        // queue page was recreated, which caused duplicate buttons and stale icons.
+        removeInjectedButtons(root.rootView ?: root)
         val context = root.context
         val dp = { v: Int -> TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), context.resources.displayMetrics).toInt() }
         val screenHeight = context.resources.displayMetrics.heightPixels
@@ -170,6 +250,17 @@ internal object AutoTransitionUi {
             if (group != null && group.childCount >= 3) {
                 container = group
                 anchor = group.getChildAt(group.childCount - 1)
+            }
+        }
+        // 1631: native queue action row changed to player_action_buttons.
+        if (container == null) {
+            val actionRowId = context.resources.getIdentifier("player_action_buttons", "id", packageName)
+            if (actionRowId != 0) {
+                val row = root.findViewById<ViewGroup>(actionRowId)
+                if (row != null && row.childCount >= 3) {
+                    container = row
+                    anchor = row.getChildAt(row.childCount - 1)
+                }
             }
         }
         // 精确定位：洗牌/重复按钮的父容器（横向按钮行），且必须在页面上部 1/3
@@ -196,8 +287,24 @@ internal object AutoTransitionUi {
             container = findNativeButtonRow(root, screenHeight / 2)
         }
         if (container == null || container !is LinearLayout || container.childCount < 3) {
+            android.util.Log.e("AMPP_UI", "container invalid ids group=$groupId shuffle=$shuffleId repeat=$repeatId action=${context.resources.getIdentifier("player_action_buttons", "id", packageName)} scan=${root.javaClass.simpleName} child=${container?.childCount}")
             FileLogger.log("UI container not found/invalid (shuffle/repeat ids: $shuffleId/$repeatId, container=${container?.javaClass?.simpleName})")
             return false
+        }
+        android.util.Log.e("AMPP_UI", "container ok=${container.javaClass.simpleName} child=${container.childCount}")
+        // Keep four equal-width slots with identical gaps. The native row has 3 weighted
+        // buttons and 12dp margins only on the first two, which made the 4th gap cramped.
+        val gap = dp(12)
+        container.gravity = android.view.Gravity.CENTER_HORIZONTAL
+        container.setPadding(gap, container.paddingTop, gap, container.paddingBottom)
+        for (index in 0 until container.childCount) {
+            val child = container.getChildAt(index) ?: continue
+            val lp = child.layoutParams as? LinearLayout.LayoutParams ?: continue
+            lp.width = 0
+            lp.weight = 1f
+            lp.marginStart = gap / 2
+            lp.marginEnd = gap / 2
+            child.layoutParams = lp
         }
 
         // 直接复用 Apple Music 原生 layout_player_button（MaterialCardView + ripple），
@@ -229,18 +336,23 @@ internal object AutoTransitionUi {
             setNativeColors(neighborBg, inactiveSource?.let(::renderedColor)?.takeIf { Color.alpha(it) > 0 } ?: Color.argb(0x1A, 255, 255, 255))
             setNativeIcon(neighborIcon)
             active = enabled
+            contentDescription = "AutoMix 自动过渡"
             setOnClickListener {
                 enabled = !enabled
                 active = enabled
-                    onToggle?.invoke(enabled)
+                FileLogger.log(
+                    "QUEUE_UI",
+                    "toggle active=$enabled bg=${if (enabled) neighborBg else "inactive"} icon=$neighborIcon",
+                )
+                onToggle?.invoke(enabled)
             }
         }
+        lastPill = java.lang.ref.WeakReference(pill)
         pill.minimumHeight = 0
         pill.layoutParams = if (container is LinearLayout) {
-            val anchorLp = anchor?.layoutParams as? LinearLayout.LayoutParams
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                marginStart = anchorLp?.marginStart ?: dp(12)
-                marginEnd = anchorLp?.marginEnd ?: 0
+                marginStart = gap / 2
+                marginEnd = gap / 2
             }
         } else {
             ViewGroup.LayoutParams(dp(110), ViewGroup.LayoutParams.MATCH_PARENT)
@@ -250,12 +362,19 @@ internal object AutoTransitionUi {
             lp.height = anchor?.height?.takeIf { it > 0 } ?: lp.height
             lp.width = 0
             lp.weight = 1f
+            lp.marginStart = gap / 2
+            lp.marginEnd = gap / 2
             pill.layoutParams = lp
         }
         // 插入到洗牌/重复按钮后面
         val index = container.indexOfChild(anchor)
         if (index >= 0) container.addView(pill, index + 1) else container.addView(pill)
-        FileLogger.log("UI button injected into ${container.javaClass.simpleName} after ${anchor?.javaClass?.simpleName} index=${container.indexOfChild(anchor)} childCount=${container.childCount}")
+        FileLogger.log(
+            "QUEUE_UI",
+            "injected container=${container.javaClass.simpleName} children=${container.childCount} " +
+                "widths=${(0 until container.childCount).map { container.getChildAt(it).width }} " +
+                "margins=${(0 until container.childCount).map { (container.getChildAt(it).layoutParams as? LinearLayout.LayoutParams)?.let { lp -> "${lp.leftMargin}/${lp.rightMargin}" } }}",
+        )
         return true
     }
 
@@ -440,10 +559,12 @@ internal class AutoMixPillView(context: Context) : View(context) {
         val cx = width / 2f
         val c1 = cx - r * 0.55f
         val c2 = cx + r * 0.55f
-        // Open: existing native-tinted symbol.
-        // Closed: light lavender ring + white right disc + pill-coloured hole.
-        val icon = if (active) nativeIcon else Color.WHITE
-        stroke.color = if (active) (icon and 0x00FFFFFF) or (0x99 shl 24) else Color.parseColor("#D7DBF0")
+        // Native shuffle/repeat icons on 1631 are a dense translucent white when off.
+        // Keep the same ink instead of a faint transparent icon; active uses the native
+        // neighbour's dark ink so it remains readable on the white active pill.
+        val activeInk = SurfaceContrast.inkFor(activeColor)
+        val icon = if (active) activeInk else Color.argb(0xE6, 255, 255, 255)
+        stroke.color = if (active) (icon and 0x00FFFFFF) or (0x99 shl 24) else icon
         stroke.strokeWidth = r * 0.22f
         canvas.drawCircle(c1, cy, r, stroke)
         val donut = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = icon }
@@ -512,6 +633,3 @@ internal class AutoMixIconView(context: Context) : View(context) {
         canvas.drawCircle(right, cy, r, stroke)
     }
 }
-
-
-

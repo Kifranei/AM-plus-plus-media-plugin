@@ -91,24 +91,25 @@ internal fun GlassPlayerDialogMaterial(backdrop: Backdrop, content: @Composable 
 }
 
 @Composable
-internal fun GlassDeleteConfirmation(backdrop: Backdrop, title: String, message: String, actions: List<GlassDialogAction>) {
+internal fun GlassDeleteConfirmation(backdrop: Backdrop, title: String, message: String, actions: List<GlassDialogAction>,
+    ink: Color = Color.White) {
     GlassPlayerDialogMaterial(backdrop) {
         Column(Modifier.fillMaxSize().padding(22.dp), verticalArrangement = Arrangement.Center) {
             if (title.isNotBlank()) {
-                BasicText(title, Modifier.fillMaxWidth(), TextStyle(color = Color.White, fontSize = 22.sp,
+                BasicText(title, Modifier.fillMaxWidth(), TextStyle(color = ink, fontSize = 22.sp,
                     fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Start))
                 Spacer(Modifier.height(10.dp))
             }
-            BasicText(message, Modifier.fillMaxWidth(), TextStyle(color = Color.White,
+            BasicText(message, Modifier.fillMaxWidth(), TextStyle(color = ink,
                 fontSize = 18.sp, textAlign = TextAlign.Start))
             Spacer(Modifier.height(24.dp))
             @Composable fun button(action: GlassDialogAction, modifier: Modifier) {
                 // Same buttons as the audio-quality card: white pill = primary (the destructive action),
                 // translucent glass pill with white text = secondary.
                 LiquidButton(action.perform, backdrop, modifier.height(48.dp),
-                    surfaceColor = if (action.destructive) Color.White.copy(alpha = .95f) else Color.White.copy(alpha = .15f)) {
+                    surfaceColor = if (action.destructive) Color.White.copy(alpha = .95f) else ink.copy(alpha = .15f)) {
                     val label = if (action.destructive && action.label == "从资料库中删除") "从资料库删除" else action.label
-                    BasicText(label, style = TextStyle(color = if (action.destructive) Color(0xFFFF3B30) else Color.White,
+                    BasicText(label, style = TextStyle(color = if (action.destructive) Color(0xFFFF3B30) else ink,
                         fontSize = 17.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center))
                 }
             }

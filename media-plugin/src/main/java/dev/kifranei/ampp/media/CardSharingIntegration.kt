@@ -152,7 +152,15 @@ internal class CardSharingIntegration(
                     param.result = null
                     val activity = getActivity.invoke(owner) as? Activity
                     val image = runCatching {
-                        val intent = param.args.firstOrNull()?.let { unwrap.invoke(it) } as? Intent
+                        val rawResult = param.args.firstOrNull()
+                        val unwrapped = rawResult?.let {
+                            runCatching { unwrap.invoke(it) }.getOrElse { _ ->
+                                // 1631 wraps the native result in a synthetic accessor class
+                                // (l5f) whose declared class differs from the profile's m4f.
+                                runCatching { it.javaClass.getMethod("a").invoke(it) }.getOrNull()
+                            }
+                        }
+                        val intent = unwrapped as? Intent
                             ?: error("Native card generation returned no image")
                         @Suppress("DEPRECATION")
                         // The story Intent's data URI is only the gradient background.

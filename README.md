@@ -1,6 +1,6 @@
 # AM 媒体增强插件
 
-用于 [AM++](https://github.com/Zennmn/AM-plus-plus) 插件系统 SDK v1 的媒体增强插件。一个插件统一提供歌词、分享、下载、播放页外观、自动过渡和**莫奈封面取色**功能；设置界面支持中英文。
+用于 [AM++](https://github.com/Zennmn/AM-plus-plus) 插件系统的媒体增强插件。一个插件统一提供歌词、分享、下载、播放页外观、自动过渡和**莫奈封面取色**功能；设置界面支持中英文。自动过渡支持“宿主 AutoMix / 插件自动过渡”总开关联动。
 
 更新日志见 [CHANGELOG.md](CHANGELOG.md)。下载见 [Releases](https://github.com/Kifranei/AM-plus-plus-media-plugin/releases/latest)。
 
@@ -14,6 +14,7 @@
 | 7.0.0 / 1614 | 完整媒体功能 profile；含显式 Monet 颜色 profile |
 | 7.0.1 / 1622、7.0.3 / 1626 | 完整媒体功能 profile；Monet 使用资源名自校验契约（缺少资源时 fail-open） |
 | 7.1.0-beta / 1629 | 全部功能已适配：1629 是一次大规模重新混淆，全部方法/字段契约已按 1629 APKM 的 DEX 逐项重映射并静态验证（106 项方法 + 43 项字段契约全部命中；profile 内验证证据 191/191 通过）。分享流程与 TTML 加载捕获在 1629 被重构，插件捕获逻辑已相应重写；静态证据齐全但仍需真机运行确认 |
+| 7.1.0-beta / 1631 | 全部媒体功能已适配并在真机验证：队列 AutoMix 总开关、宿主/插件自动过渡互斥接管、异形封面比例、手动切歌封面溶解、专辑下载按钮取色均正常 |
 
 ## 功能
 
