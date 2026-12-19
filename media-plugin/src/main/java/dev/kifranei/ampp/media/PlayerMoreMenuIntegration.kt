@@ -32,8 +32,6 @@ internal class PlayerMoreMenuIntegration(private val build: TargetBuild, private
             ?: return TargetCapabilityInstall.Unsupported("No verified player-menu contract for ${build.displayName}")
         val create = PluginProfiles.method("more-dialog-create")
         val destroy = PluginProfiles.method("more-dialog-destroy")
-        val controller = PluginProfiles.field("more-dialog-controller")
-        val playerMethod = PluginProfiles.method("player-action-sheet-method")
         val dialogType = PluginProfiles.type(names.getString("dialogClass"))
         val scope = PluginScope()
         val owners = IdentityHashMap<Any, Dialog>()
@@ -74,6 +72,9 @@ internal class PlayerMoreMenuIntegration(private val build: TargetBuild, private
                     if (activity.isFinishing || activity.isDestroyed) return
                     val listId = activity.resources.getIdentifier(names.getString("listId"), "id", build.packageName)
                     val coordinatorId = activity.resources.getIdentifier(names.getString("coordinatorId"), "id", build.packageName)
+                    // Dialog.show dispatches onCreate lazily; findViewById is empty until
+                    // the decor is inflated (1631 no longer creates eagerly in the fragment).
+                    runCatching { dialog.create() }.getOrElse { return }
                     val list = dialog.findViewById<ViewGroup>(listId) ?: return
                     val container = list.parent as? ViewGroup ?: return
                     if (container.id != coordinatorId) return

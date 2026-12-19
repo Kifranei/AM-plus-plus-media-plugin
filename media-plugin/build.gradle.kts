@@ -58,30 +58,30 @@ dependencies {
     implementation("org.luckypray:dexkit:2.2.0")
     // Miuix settings UI. Compose runtime/foundation are supplied by AM++ (hostRendering),
     // so exclude all Compose/Kotlin transitives and only bundle Miuix itself.
-    implementation("top.yukonga.miuix.kmp:miuix-ui:0.9.5-rc06") {
+    implementation("top.yukonga.miuix.kmp:miuix-ui:0.9.5-rc05") {
         exclude(group = "org.jetbrains.compose")
         exclude(group = "org.jetbrains.kotlin")
         composeRuntimeGroups.forEach { exclude(group = it) }
         exclude(group = "androidx.navigationevent")
     }
-    implementation("top.yukonga.miuix.kmp:miuix-glass:0.9.5-rc06") {
+    implementation("top.yukonga.miuix.kmp:miuix-glass:0.9.5-rc05") {
         exclude(group = "org.jetbrains.compose")
         exclude(group = "org.jetbrains.kotlin")
         composeRuntimeGroups.forEach { exclude(group = it) }
     }
-    implementation("top.yukonga.miuix.kmp:miuix-preference:0.9.5-rc06") {
+    implementation("top.yukonga.miuix.kmp:miuix-preference:0.9.5-rc05") {
         exclude(group = "org.jetbrains.compose")
         exclude(group = "org.jetbrains.kotlin")
         composeRuntimeGroups.forEach { exclude(group = it) }
         exclude(group = "androidx.navigationevent")
     }
     // Miuix references these; host does not provide them.
-    implementation("androidx.navigationevent:navigationevent-compose:1.1.2") {
+    implementation("androidx.navigationevent:navigationevent-compose:1.2.0") {
         exclude(group = "org.jetbrains.compose")
         exclude(group = "org.jetbrains.kotlin")
         composeRuntimeGroups.forEach { exclude(group = it) }
     }
-    implementation("androidx.navigationevent:navigationevent:1.1.2") {
+    implementation("androidx.navigationevent:navigationevent:1.2.0") {
         exclude(group = "org.jetbrains.compose")
         exclude(group = "org.jetbrains.kotlin")
         composeRuntimeGroups.forEach { exclude(group = it) }

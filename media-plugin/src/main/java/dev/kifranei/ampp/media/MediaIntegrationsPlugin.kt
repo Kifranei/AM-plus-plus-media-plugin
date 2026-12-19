@@ -193,19 +193,29 @@ class MediaIntegrationsPlugin : AmppPlugin() {
                 }
             }
         }
-        val view = PluginGlassHostView(context, bleedDp = 0).apply {
-            content {
-                MiuixSettingsPage(
-                    text = text,
-                    initial = initial,
-                    hostVersionCode = runtime.hostVersionCode.toInt(),
-                    oplusUnsupported = OplusRomDetector.current,
-                    featureSupport = listOf("lyricon", "systemLyricDelivery", "iosControls", "playerGlass", "playerAppearance",
-                        "volumeBar", "sharing", "contentDownloads", "autoTransition", "monet")
-                        .associateWith(PluginProfiles::supports),
-                    status = ArrayList(status),
-                    onPersist = ::persist,
-                )
+        val view = runCatching {
+            PluginGlassHostView(context, bleedDp = 0).apply {
+                content {
+                    MiuixSettingsPage(
+                        text = text,
+                        initial = initial,
+                        hostVersionCode = runtime.hostVersionCode.toInt(),
+                        oplusUnsupported = OplusRomDetector.current,
+                        featureSupport = listOf("lyricon", "systemLyricDelivery", "iosControls", "playerGlass", "playerAppearance",
+                            "volumeBar", "sharing", "contentDownloads", "autoTransition", "monet")
+                            .associateWith(PluginProfiles::supports),
+                        status = ArrayList(status),
+                        onPersist = ::persist,
+                    )
+                }
+            }
+        }.getOrElse { failure ->
+            // A throwing session construction fails the whole plugin in the host; degrade to a
+            // plain native error page so the plugin session and its features stay alive.
+            MediaRuntime.log("Plugin settings view failed; showing native fallback", failure)
+            TextView(context).apply {
+                setPadding(48, 48, 48, 48)
+                this.text = "${text.startupFailed}: ${failure.javaClass.simpleName}: ${failure.message}"
             }
         }
         return object : PluginSettingsSession {

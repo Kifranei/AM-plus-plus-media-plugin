@@ -90,7 +90,10 @@ internal data class MediaSettings(
 }
 internal class MediaSettingsStore(private val directory: File) {
     private val file get() = File(directory, "settings.json")
-    fun read(): MediaSettings = if (file.isFile) MediaSettings.decode(file.readText(Charsets.UTF_8)) else MediaSettings()
+    // A truncated/corrupt file must not kill onLoad or createSettings — fall back to defaults.
+    fun read(): MediaSettings = runCatching {
+        if (file.isFile) MediaSettings.decode(file.readText(Charsets.UTF_8)) else MediaSettings()
+    }.getOrDefault(MediaSettings())
     @Synchronized fun write(value: MediaSettings) {
         check(directory.isDirectory || directory.mkdirs())
         val temporary = File(directory, "settings.json.tmp")

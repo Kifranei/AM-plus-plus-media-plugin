@@ -1304,7 +1304,7 @@
     }
   },
   "verification": {
-    "version_code": "1629",
+    "version_code": "1631",
     "methods": {
       "Leightbitlab/com/blurview/BlurView;": [
         "draw(Landroid/graphics/Canvas;)V"

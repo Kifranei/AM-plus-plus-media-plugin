@@ -42,7 +42,7 @@ def main():
             assert archive.getinfo("assets/" + asset).file_size > 0, asset
         index = json.loads(archive.read("assets/profiles.json"))
         shipped = [(item["versionName"], item["versionCode"], item["asset"]) for item in index["profiles"]]
-        assert [code for _, code, _ in shipped] == [1606, 1607, 1609, 1611, 1613, 1614, 1622, 1626, 1629], shipped
+        assert [code for _, code, _ in shipped] == [1606, 1607, 1609, 1611, 1613, 1614, 1622, 1626, 1629, 1631], shipped
         assert {n for n in names if n.startswith("assets/applemusic-")} == {"assets/" + asset for _, _, asset in shipped}
         for name, code, asset in shipped:
             profile = json.loads(archive.read("assets/" + asset))
@@ -63,9 +63,14 @@ def main():
                 classes = dex.dex_classes(data)
                 assert not definitions.keys() & classes.keys(), "Duplicate DEX definitions"
                 definitions.update(classes)
-                # Host drawBackdrop-<hash> is compiler-mangled and changes across AM++ builds: never call it directly.
+                # Host com.kyant.backdrop drawBackdrop-<hash> is compiler-mangled and changes across AM++
+                # builds: never call it directly. The bundled Miuix blur package legitimately references
+                # its own top.yukonga.miuix.kmp.blur.drawBackdrop-<hash> methods, which ship together.
+                MIUIX_INTERNAL = {"drawBackdrop-HHXKTYk", "drawBackdrop-iCOoat0"}
                 for hit in re.finditer(rb"drawBackdrop-[A-Za-z0-9_]+", data):
-                    raise AssertionError("Direct call to mangled host drawBackdrop: " + hit.group().decode())
+                    name = hit.group().decode()
+                    if name not in MIUIX_INTERNAL:
+                        raise AssertionError("Direct call to mangled host drawBackdrop: " + name)
         entry = "L" + manifest["entryClass"].replace(".", "/") + ";"
         assert definitions[entry]["super"] == "Ldev/amenhancer/plugin/api/AmppPlugin;"
         assert "<init>()V" in definitions[entry]["methods"]
