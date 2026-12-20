@@ -11,7 +11,7 @@ class MonetProfileTest {
     private fun document(code: Long) = JSONObject(File(assets, entries.first { it.versionCode == code }.asset).readText())
 
     @Test fun `verified Monet sections ship with the builds inherited from the standalone plugin`() {
-        val expected = setOf(1606L, 1607L, 1609L, 1611L, 1613L, 1614L, 1629L, 1631L)
+        val expected = setOf(1606L, 1607L, 1609L, 1611L, 1613L, 1614L, 1629L, 1631L, 1635L)
         val actual = entries.filter { document(it.versionCode).has("monet") }.map { it.versionCode }.toSet()
         assertEquals(expected, actual)
     }

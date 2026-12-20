@@ -51,6 +51,12 @@
       "versionName": "7.1.0-beta",
       "versionCode": 1631,
       "asset": "applemusic-1631.json"
+    },
+    {
+      "packageName": "com.apple.android.music",
+      "versionName": "7.1.0",
+      "versionCode": 1635,
+      "asset": "applemusic-1635.json"
     }
   ]
 }
