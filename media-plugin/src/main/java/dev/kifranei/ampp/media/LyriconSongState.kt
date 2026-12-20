@@ -2,17 +2,36 @@ package dev.kifranei.ampp.media
 
 import io.github.proify.lyricon.lyric.model.Song
 
+internal enum class LyriconLyricSource(val tag: String) {
+    REQUEST_MODEL("req"),
+    UI_BUILD("ui"),
+    INSTALLED("inst"),
+}
+
 /** Prevent late lyric completions from replacing a newer track; cache pre-metadata completions. */
-internal class LyriconSongState(private val publish: (Song?) -> Unit) {
-    private val songs = object : LinkedHashMap<String, Song>(16, .75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Song>?): Boolean = size > 16
+internal class LyriconSongState(
+    private val clock: () -> Long,
+    private val publish: (Song?) -> Unit,
+) {
+    constructor(publish: (Song?) -> Unit) : this(System::currentTimeMillis, publish)
+
+    private data class CachedLyrics(
+        val song: Song,
+        val source: LyriconLyricSource,
+        val updatedAtMs: Long,
+        val hasTranslation: Boolean,
+        val hasWordTiming: Boolean,
+    )
+
+    private val songs = object : LinkedHashMap<String, CachedLyrics>(16, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedLyrics>?): Boolean = size > 16
     }
-    private val installedIds = HashSet<String>()
     private var metadata: Song? = null
     private var sent: Song? = null
     private var auxiliary = LyriconAuxiliarySelection()
     val currentId: String? get() = metadata?.id
-    val hasLyrics: Boolean get() = !metadata?.id?.let(songs::get)?.lyrics.isNullOrEmpty()
+    val hasLyrics: Boolean get() = !metadata?.id?.let(songs::get)?.song?.lyrics.isNullOrEmpty()
+    val currentSource: LyriconLyricSource? get() = metadata?.id?.let(songs::get)?.source
 
     fun auxiliary(selection: LyriconAuxiliarySelection) {
         if (selection == auxiliary) return
@@ -26,19 +45,92 @@ internal class LyriconSongState(private val publish: (Song?) -> Unit) {
         sendCurrent()
         return changed
     }
-    fun lyrics(song: Song, installed: Boolean = false) {
+
+    fun lyrics(song: Song, installed: Boolean = false) =
+        lyrics(song, if (installed) LyriconLyricSource.INSTALLED else LyriconLyricSource.REQUEST_MODEL)
+
+    fun lyrics(song: Song, source: LyriconLyricSource) {
         val id = song.id ?: return
-        if (!installed && id in installedIds) return
-        songs[id] = song.deepCopy()
-        installedIds.retainAll(songs.keys)
-        if (installed) installedIds += id
+        val now = clock()
+        val incoming = toCached(song.deepCopy(), source, now)
+        val existing = songs[id]
+        if (!shouldAccept(existing, incoming, now)) return
+        songs[id] = incoming
         if (id == currentId) sendCurrent()
     }
+
+    private fun shouldAccept(existing: CachedLyrics?, incoming: CachedLyrics, now: Long): Boolean {
+        if (existing == null) return true
+        val existingNonEmpty = !existing.song.lyrics.isNullOrEmpty()
+        val incomingEmpty = incoming.song.lyrics.isNullOrEmpty()
+        if (existingNonEmpty && incomingEmpty) return false
+
+        val withinRaceWindow = (now - existing.updatedAtMs) in 0..RACE_WINDOW_MS
+        val losesTranslation = existing.hasTranslation && !incoming.hasTranslation
+        val losesWordTiming = existing.hasWordTiming && !incoming.hasWordTiming
+        val isDowngrade = losesTranslation || losesWordTiming
+        val sameContent = sameLyricText(existing.song, incoming.song)
+
+        return when (incoming.source) {
+            LyriconLyricSource.REQUEST_MODEL -> {
+                if (existing.source != LyriconLyricSource.REQUEST_MODEL) return false
+                if (sameContent && isDowngrade) return false
+                !(withinRaceWindow && isDowngrade)
+            }
+            LyriconLyricSource.UI_BUILD -> {
+                // buildTimeRangeToLyricsMap on Apple Music's UI ViewModel runs before
+                // PlayerLyricsViewFragment selects the translation language, so src=ui
+                // routinely arrives with translated=0 seconds after src=inst. Never let
+                // UI_BUILD downgrade or churn an already-installed snapshot.
+                if (existing.source == LyriconLyricSource.INSTALLED) {
+                    if (isDowngrade) return false
+                    if (sameContent && !(incoming.hasTranslation && !existing.hasTranslation)) return false
+                    return true
+                }
+                if (sameContent && isDowngrade) return false
+                !(withinRaceWindow && isDowngrade)
+            }
+            LyriconLyricSource.INSTALLED -> {
+                if (existing.source == LyriconLyricSource.INSTALLED) {
+                    if (sameContent && isDowngrade) return false
+                    return true
+                }
+                if (sameContent && isDowngrade) return false
+                !(withinRaceWindow && isDowngrade)
+            }
+        }
+    }
+
+    private fun sameLyricText(a: Song, b: Song): Boolean {
+        val la = a.lyrics.orEmpty()
+        val lb = b.lyrics.orEmpty()
+        if (la.size != lb.size) return false
+        for (i in la.indices) {
+            if (la[i].text != lb[i].text) return false
+        }
+        return true
+    }
+
+    private fun toCached(song: Song, source: LyriconLyricSource, now: Long): CachedLyrics {
+        val lines = song.lyrics.orEmpty()
+        return CachedLyrics(
+            song = song,
+            source = source,
+            updatedAtMs = now,
+            hasTranslation = lines.any { !it.translation.isNullOrBlank() || !it.roma.isNullOrBlank() },
+            hasWordTiming = lines.any { !it.words.isNullOrEmpty() },
+        )
+    }
+
     private fun sendCurrent() {
         val base = metadata
-        val lyrics = base?.id?.let(songs::get)
+        val lyrics = base?.id?.let(songs::get)?.song
         val next = base?.copy(duration = base.duration.takeIf { it > 0 } ?: lyrics?.duration ?: 0L,
             lyrics = lyrics?.lyrics)?.let(auxiliary::apply)
         if (next != sent) { sent = next; publish(next) }
+    }
+
+    companion object {
+        internal const val RACE_WINDOW_MS = 2_000L
     }
 }

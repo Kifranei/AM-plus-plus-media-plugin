@@ -49,6 +49,12 @@ internal class SystemLyricDeliveryIntegration(
     private val superLyric = SuperLyricBridge()
     private val lyricGetter = LyricGetterBridge(application)
 
+    private val state = LyriconSongState { updated ->
+        song = updated
+        lastLineKey = null
+        publish(force = true)
+    }
+
     private val tick = object : Runnable {
         override fun run() {
             if (!running || playback?.state != PlaybackState.STATE_PLAYING || !screenOn()) return
@@ -86,37 +92,21 @@ internal class SystemLyricDeliveryIntegration(
             val requestModel = constructor.newInstance(application)
             var requestedId: String? = null
             val parser = LyriconNativeSongParser { Html.fromHtml(it, Html.FROM_HTML_MODE_LEGACY).toString() }
-            val songs = object : LinkedHashMap<String, Song>(16, .75f, true) {
-                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Song>?): Boolean = size > 16
-            }
-            val installedIds = HashSet<String>()
 
             fun request() {
                 val current = currentSong.current() ?: return
                 val id = current.details.appleMusicId.toString()
-                if (songs[id]?.lyrics.isNullOrEmpty().not() || requestedId == id || !item.isInstance(current.item)) return
+                if (id != state.currentId || state.hasLyrics || requestedId == id || !item.isInstance(current.item)) return
                 requestedId = id
                 runCatching { loadLyrics.invoke(requestModel, current.item) }
                     .onFailure { requestedId = null; MediaRuntime.log("system lyric request failed", it) }
             }
 
-            fun capture(pointerValue: Any?, installed: Boolean = false) {
+            fun capture(pointerValue: Any?, source: LyriconLyricSource) {
                 if (pointerValue == null) return
                 runCatching {
                     val parsed = parser.parse(pointerValue) ?: return@runCatching
-                    val id = parsed.id ?: return@runCatching
-                    if (!installed && id in installedIds) return@runCatching
-                    songs[id] = parsed
-                    installedIds.retainAll(songs.keys)
-                    if (installed) installedIds += id
-                    main.post {
-                        if (!scope.isActive) return@post
-                        if (id == songMeta?.id) {
-                            song = parsed
-                            lastLineKey = null
-                            publish(force = true)
-                        }
-                    }
+                    main.post { if (scope.isActive) state.lyrics(parsed, source) }
                 }.onFailure { MediaRuntime.log("system lyric snapshot failed", it) }
             }
 
@@ -139,7 +129,8 @@ internal class SystemLyricDeliveryIntegration(
             })
             hook(buildLyrics, object : PluginMethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
-                    if (param.throwable == null && param.thisObject === requestModel) runCatching {
+                    val fromRequestModel = param.thisObject === requestModel
+                    if (param.throwable == null && fromRequestModel) runCatching {
                         val ptr = param.args.getOrNull(0) ?: return@runCatching
                         val language = systemLanguage.invoke(param.thisObject) as String
                         val native = unwrap.invoke(ptr) ?: return@runCatching
@@ -147,13 +138,17 @@ internal class SystemLyricDeliveryIntegration(
                         val pronunciation = matchPronunciation.invoke(null, pronunciationLanguages.invoke(native)) as? String
                         if (pronunciation != null) selectPronunciation.invoke(native, pronunciation)
                     }.onFailure { MediaRuntime.log("system lyric translation selection failed", it) }
-                    if (param.throwable == null) capture(param.args.getOrNull(0))
+                    if (param.throwable == null) {
+                        val source = if (fromRequestModel) LyriconLyricSource.REQUEST_MODEL else LyriconLyricSource.UI_BUILD
+                        capture(param.args.getOrNull(0), source)
+                    }
                 }
             })
             hook(installLyrics, object : PluginMethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (param.throwable == null) runCatching {
-                        capture(installedPointer.get(param.thisObject), installed = true)
+                        val ptr = installedPointer.get(param.thisObject) ?: param.args.getOrNull(0)
+                        capture(ptr, LyriconLyricSource.INSTALLED)
                     }.onFailure { MediaRuntime.log("system lyric installed snapshot failed", it) }
                 }
             })
@@ -174,12 +169,13 @@ internal class SystemLyricDeliveryIntegration(
                                 durationMs = metadata.getLong(MediaMetadata.METADATA_KEY_DURATION),
                             )
                         }
-                        val changed = meta?.id != songMeta?.id
+                        val metaSong = meta?.let {
+                            Song(id = it.id, name = it.title, artist = it.artist, duration = it.durationMs)
+                        }
                         songMeta = meta
+                        val changed = state.metadata(metaSong)
                         if (changed) {
                             requestedId = null
-                            lastLineKey = null
-                            song = id?.let { songs[it] }
                             if (meta == null) {
                                 playback = null
                                 main.removeCallbacks(tick)
@@ -187,7 +183,6 @@ internal class SystemLyricDeliveryIntegration(
                             }
                         }
                         request()
-                        if (changed) publish(force = true)
                     }
                 }
             })
