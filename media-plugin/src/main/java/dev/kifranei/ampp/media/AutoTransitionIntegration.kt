@@ -742,7 +742,9 @@ internal class AutoTransitionIntegration(
                         // 已经拦截了新封面、等待溶解期间，宿主的任何再次 setImageDrawable
                         // 都必须继续挡住；否则会在动画开始前闪一帧新封面。
                         if (pendingNewCover != null || coverRegional != null) {
-                            flog("cover: 等待溶解期间阻止 setImageDrawable")
+                            val nd = param.args[0] as? android.graphics.drawable.Drawable
+                            if (nd != null) recordLatestCoverDuringTransition(view, nd)
+                            flog("cover: 等待溶解期间阻止 setImageDrawable（已记录最新图）")
                             param.result = null
                             return
                         }
@@ -822,14 +824,14 @@ internal class AutoTransitionIntegration(
                                 coverHoldRunnable?.let { coverHoldHandler.removeCallbacks(it) }
                                 // 超时兜底：如果 8 秒内 crossfade 还没开始，就允许显示新封面（避免一直停在旧封面）
                                 val holdView = view
-                                val holdNew = pendingNewCover
                                 val runnable = Runnable {
                                     runCatching {
-                                        if (coverDissolve == null && !crossfadeInProgress && pendingNewCover === holdNew) {
-                                            flog("cover: 超时兜底，允许显示新封面")
+                                        val latest = pendingNewCover
+                                        if (coverDissolve == null && coverRegional == null && !crossfadeInProgress && latest != null) {
+                                            flog("cover: 超时兜底，允许显示新封面（最新图）")
                                             isSettingCover[holdView] = true
-                                            holdView.setImageDrawable(holdNew)
-                                            currentCoverDrawable = holdNew
+                                            holdView.setImageDrawable(latest)
+                                            currentCoverDrawable = latest
                                             isSettingCover[holdView] = false
                                             pendingNewCover = null
                                             lastCoverDrawable = null
@@ -926,8 +928,11 @@ internal class AutoTransitionIntegration(
                             val bitmap = param.args[0] as? android.graphics.Bitmap ?: return
                             if (isSettingCover[view] == true) return
                             if (pendingNewCover != null || coverRegional != null) {
+                                if (!isBlankBitmap(bitmap)) {
+                                    recordLatestCoverDuringTransition(view, android.graphics.drawable.BitmapDrawable(view.resources, bitmap))
+                                }
                                 param.result = null
-                                flog("cover: setImageBitmap 等待溶解期间阻止")
+                                flog("cover: setImageBitmap 等待溶解期间阻止（已记录最新图）")
                                 return
                             }
                             val previous = view.drawable ?: return
@@ -1164,9 +1169,24 @@ internal class AutoTransitionIntegration(
         return total > 0 && blank.toFloat() / total > 0.82f
     }
 
-    private fun triggerCoverDissolve(view: android.widget.ImageView, oldCover: android.graphics.drawable.Drawable, newCover: android.graphics.drawable.Drawable) {
+    private fun recordLatestCoverDuringTransition(view: android.widget.ImageView, drawable: android.graphics.drawable.Drawable): Boolean {
+        if (pendingNewCover == null && coverRegional == null) return false
+        if (isBlankArtwork(drawable)) { flog("cover: 过渡期间空白占位，保留已捕获封面"); return true }
+        val copy = drawable.constantState?.newDrawable()?.mutate() ?: drawable
+        pendingNewCover = copy
+        coverView = view
+        val regional = coverRegional
+        if (regional != null && view.width > 0 && view.height > 0) {
+            runCatching { val bmp = drawableToBitmap(copy, view.width, view.height); regional.updateNewBitmap(bmp); lastCoverBitmap = bmp }
+        }
+        flog("cover: 过渡期间记录最新封面 ${drawable.intrinsicWidth}x${drawable.intrinsicHeight}")
+        return true
+    }
+
+    private fun triggerCoverDissolve(view: android.widget.ImageView, oldCover: android.graphics.drawable.Drawable, capturedNewCover: android.graphics.drawable.Drawable) {
         runCatching {
             if (coverRegional != null) return@runCatching
+            val newCover = pendingNewCover ?: capturedNewCover
             val w = view.width
             val h = view.height
             if (w <= 0 || h <= 0) return@runCatching
@@ -1212,19 +1232,23 @@ internal class AutoTransitionIntegration(
                 addListener(object : android.animation.AnimatorListenerAdapter() {
                     override fun onAnimationEnd(animation: android.animation.Animator) {
                         runCatching {
+                            if (coverRegional !== dissolve) return@runCatching
                             coverOverlayView?.let { ov ->
                                 ov.animate().cancel()
                                 (ov.parent as? android.view.ViewGroup)?.removeView(ov)
                             }
                             coverOverlayView = null
+                            val latest = pendingNewCover ?: newCover
+                            val latestBitmap = if (latest === newCover) newBitmap else runCatching { drawableToBitmap(latest, w, h) }.getOrDefault(newBitmap)
+                            val finalCover = if (isBlankBitmap(latestBitmap) && !isBlankBitmap(newBitmap)) newCover else latest
                             isSettingCover[view] = true
-                            if (isBlankBitmap(newBitmap)) {
+                            if (isBlankBitmap(latestBitmap) && isBlankBitmap(newBitmap)) {
                                 flog("cover: 新封面仍是空白占位，先保留旧封面")
                             } else {
-                                view.setImageDrawable(newCover)
+                                view.setImageDrawable(finalCover)
                             }
                             isSettingCover[view] = false
-                            currentCoverDrawable = newCover.constantState?.newDrawable()?.mutate() ?: newCover
+                            currentCoverDrawable = finalCover.constantState?.newDrawable()?.mutate() ?: finalCover
                             if (coverRegional === dissolve) coverRegional = null
                             if (!crossfadeInProgress) {
                                 pendingNewCover = null
@@ -1589,11 +1613,12 @@ internal class AutoTransitionIntegration(
             transitionEndRunnable = null
             visualFinalizeRunnable?.let { coverHoldHandler.removeCallbacks(it) }
             visualFinalizeRunnable = null
-            coverRegionalAnimator?.cancel()
+            val regionalAnimator = coverRegionalAnimator
             coverRegionalAnimator = null
+            coverRegional = null
+            regionalAnimator?.cancel()
             coverOverlayView?.let { ov -> (ov.parent as? android.view.ViewGroup)?.removeView(ov) }
             coverOverlayView = null
-            coverRegional = null
             coverOverlayAnimator?.cancel()
             coverOverlayAnimator = null
             coverOverlay?.let { overlay -> (overlay.parent as? android.view.ViewGroup)?.removeView(overlay) }
@@ -1609,7 +1634,7 @@ internal class AutoTransitionIntegration(
                 isSettingCover[v] = false
             } else {
                 val newCover = pendingNewCover
-                if (v != null && newCover != null) {
+                if (v != null && newCover != null && !isBlankArtwork(newCover)) {
                     isSettingCover[v] = true
                     v.setImageDrawable(newCover)
                     currentCoverDrawable = newCover.constantState?.newDrawable()?.mutate() ?: newCover

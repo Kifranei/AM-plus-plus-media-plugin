@@ -18,9 +18,10 @@ import android.graphics.drawable.Drawable
  */
 internal class RegionalDissolveDrawable(
     private val oldBitmap: Bitmap,
-    private val newBitmap: Bitmap,
+    private var newBitmap: Bitmap,
     private val noiseBitmap: Bitmap,
 ) : Drawable() {
+    fun updateNewBitmap(bitmap: Bitmap) { newBitmap = bitmap; invalidateSelf() }
     var progress: Float = 0f
         set(value) {
             field = value.coerceIn(0f, 1f)

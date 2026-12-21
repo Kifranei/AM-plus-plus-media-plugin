@@ -32,14 +32,14 @@ internal class LyriconIntegration(
     private var playback: PlaybackState? = null
     private var session: Any? = null
     @Volatile private var running = false
-    private val state = LyriconSongState { song ->
+    private val state: LyriconSongState = LyriconSongState { song ->
         provider?.player?.setDisplayTranslation(song?.lyrics.orEmpty().any { !it.translation.isNullOrBlank() })
         provider?.player?.setDisplayRoma(false)
         provider?.player?.setSong(song)
         val lines = song?.lyrics.orEmpty()
         val mismatches = lines.count { line -> !line.words.isNullOrEmpty() &&
             line.words!!.joinToString("") { word -> word.text.orEmpty() } != line.text }
-        MediaRuntime.log("lyricon: song=${song?.id} lines=${lines.size} " +
+        MediaRuntime.log("lyricon: song=${song?.id} src=${state.currentSource?.tag ?: "none"} lines=${lines.size} " +
             "translated=${lines.count { !it.translation.isNullOrBlank() }} " +
             "wordLines=${lines.count { !it.words.isNullOrEmpty() }} " +
             "multiWordLines=${lines.count { (it.words?.size ?: 0) > 1 }} " +
@@ -109,18 +109,19 @@ internal class LyriconIntegration(
                 }
             })
             val parser = LyriconNativeSongParser { Html.fromHtml(it, Html.FROM_HTML_MODE_LEGACY).toString() }
-            fun capture(pointer: Any?, installed: Boolean = false) {
+            fun capture(pointer: Any?, source: LyriconLyricSource) {
                 if (pointer == null) return
                 runCatching {
                     val song = parser.parse(pointer) ?: return@runCatching
-                    main.post { if (scope.isActive) state.lyrics(song, installed) }
+                    main.post { if (scope.isActive) state.lyrics(song, source) }
                 }.onFailure { MediaRuntime.log("lyricon native lyric snapshot failed", it) }
             }
             hook(buildLyrics, object : PluginMethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
+                    val fromRequestModel = param.thisObject === requestModel
                     // The dedicated request model does not run the UI fragment's F2 language
                     // setup. Select its translation language before snapshotting its lyrics.
-                    if (param.throwable == null && param.thisObject === requestModel) runCatching {
+                    if (param.throwable == null && fromRequestModel) runCatching {
                         val ptr = param.args.getOrNull(0) ?: return@runCatching
                         val language = systemLanguage.invoke(param.thisObject) as String
                         val native = unwrap.invoke(ptr) ?: return@runCatching
@@ -128,14 +129,18 @@ internal class LyriconIntegration(
                         val pronunciation = matchPronunciation.invoke(null, pronunciationLanguages.invoke(native)) as? String
                         if (pronunciation != null) selectPronunciation.invoke(native, pronunciation)
                     }.onFailure { MediaRuntime.log("lyricon translation selection failed", it) }
-                    if (param.throwable == null) capture(param.args.getOrNull(0))
+                    if (param.throwable == null) {
+                        val source = if (fromRequestModel) LyriconLyricSource.REQUEST_MODEL else LyriconLyricSource.UI_BUILD
+                        capture(param.args.getOrNull(0), source)
+                    }
                 }
             })
             // This also receives the final manual/automatic replacement supplied by AM++.
             hook(installLyrics, object : PluginMethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (param.throwable == null) runCatching {
-                        capture(installedPointer.get(param.thisObject), installed = true)
+                        val ptr = installedPointer.get(param.thisObject) ?: param.args.getOrNull(0)
+                        capture(ptr, LyriconLyricSource.INSTALLED)
                     }.onFailure { MediaRuntime.log("lyricon installed lyric snapshot failed", it) }
                 }
             })
