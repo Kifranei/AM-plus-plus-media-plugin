@@ -339,4 +339,16 @@ class ContentDownloadAnchorStabilityTest {
         assertFalse(contentDownloadIsBadgeText(""))
         assertFalse(contentDownloadIsBadgeText("Explicit Hits"))
     }
+
+    @Test fun `anchor probe logs emit only on non-empty snapshot changes`() {
+        val first = listOf("node=1 cls=h0j props=[] text=null", "node=2 cls=h0j props=[Text] text=SingletonList")
+        val same = listOf("node=1 cls=h0j props=[] text=null", "node=2 cls=h0j props=[Text] text=SingletonList")
+        val changed = listOf("node=1 cls=h0j props=[Text] text=SingletonList")
+
+        assertFalse(shouldEmitContentDownloadAnchorProbe(null, emptyList()))
+        assertTrue(shouldEmitContentDownloadAnchorProbe(null, first))
+        assertFalse(shouldEmitContentDownloadAnchorProbe(first, same))
+        assertFalse(shouldEmitContentDownloadAnchorProbe(first, emptyList()))
+        assertTrue(shouldEmitContentDownloadAnchorProbe(first, changed))
+    }
 }
