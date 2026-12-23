@@ -1,18 +1,20 @@
 package dev.kifranei.ampp.media
 
-import android.graphics.Color
+import android.animation.Animator
+import android.graphics.Bitmap
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
-import android.os.Looper
+import android.graphics.drawable.DrawableWrapper
+import android.graphics.drawable.LayerDrawable
 import android.os.Handler
-import android.animation.Animator
+import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.widget.ImageView
 import android.widget.TextView
-import java.util.WeakHashMap
 import java.lang.ref.WeakReference
+import java.util.WeakHashMap
 
 /**
  * The native square container owns the big cover size; a transition-sized child does not.
@@ -21,20 +23,103 @@ import java.lang.ref.WeakReference
  */
 internal class PlayerArtworkRecovery(private val build: TargetBuild) {
     companion object {
+        private const val MAX_UNWRAP_DEPTH = 8
+
         /** Host AutoMix owns the cover animation; never resize/hide its ImageView. */
         @Volatile var hostAutoMixActive = false
+
+        internal enum class PrepareLayoutAction { EXPAND_TO_MATCH_PARENT, APPLY_ASPECT_ONLY }
+
+        /** 决定 prepare() 时是否先扩展为 MATCH_PARENT；非 WRAP_CONTENT 分支仍需继续应用比例修正。 */
+        internal fun decidePrepareLayout(width: Int, height: Int): PrepareLayoutAction =
+            if (width == ViewGroup.LayoutParams.WRAP_CONTENT || height == ViewGroup.LayoutParams.WRAP_CONTENT) {
+                PrepareLayoutAction.EXPAND_TO_MATCH_PARENT
+            } else {
+                PrepareLayoutAction.APPLY_ASPECT_ONLY
+            }
+
+        /**
+         * 仅在宿主 AutoMix 过渡动画进行中跳过 player-artwork-resize。
+         * [hostAutoMixActive] 表示宿主 AutoMix 开关常开，而非过渡期；若据此一直跳过，宿主保存的
+         * 目标尺寸始终是正方形，下一次重新测量会把异形卡片刷回 1:1。
+         */
+        internal fun shouldResizeHost(hostAutoMixActive: Boolean, transitionActive: Boolean): Boolean =
+            !(hostAutoMixActive && transitionActive)
+
+        /** 沿包装链向内解包，直到 [next] 返回 null；带深度上限防止环引用。 */
+        internal fun <T : Any> innermost(root: T, maxDepth: Int = MAX_UNWRAP_DEPTH, next: (T) -> T?): T {
+            var current = root
+            repeat(maxDepth) { current = next(current)?.takeIf { it !== current } ?: return current }
+            return current
+        }
+
+        /** 图层中自顶向下第一个具备有效尺寸的图层（TransitionDrawable 末层即新封面）。 */
+        internal fun <T> topSized(layers: List<T?>, size: (T) -> Pair<Int, Int>): T? =
+            layers.asReversed().firstOrNull { layer -> layer != null && size(layer).let { it.first > 0 && it.second > 0 } }
+
+        private fun unwrapGeneric(drawable: Drawable): Drawable? {
+            runCatching { drawable.current }.getOrNull()?.takeIf { it !== drawable }?.let { return it }
+            runCatching { drawable.javaClass.getMethod("getWrappedDrawable").invoke(drawable) as? Drawable }
+                .getOrNull()?.takeIf { it !== drawable }?.let { return it }
+            return runCatching { drawable.javaClass.getMethod("getDrawable").invoke(drawable) as? Drawable }
+                .getOrNull()?.takeIf { it !== drawable }
+        }
+
+        /** 取 ImageView 实际展示的封面 Drawable，穿透 TransitionDrawable / LayerDrawable / DrawableWrapper / 圆角包装。 */
+        private fun contentDrawable(drawable: Drawable, maxDepth: Int = MAX_UNWRAP_DEPTH): Drawable {
+            if (maxDepth <= 0) return drawable
+            return innermost(drawable, maxDepth) { current ->
+                when (current) {
+                    is BitmapDrawable -> null
+                    is DissolveDrawable -> current.newDrawable
+                    is LayerDrawable -> topSized((0 until current.numberOfLayers).map(current::getDrawable)) {
+                        if (it === current) -1 to -1 else drawableDimensionsInner(it, maxDepth - 1)
+                    }
+                    is DrawableWrapper -> current.drawable
+                    else -> unwrapGeneric(current)
+                }
+            }
+        }
+
+        /** 解包 Drawable 后提取位图（兼容 BitmapDrawable 与 RoundedBitmapDrawable 等含 getBitmap() 的包装）。 */
+        internal fun extractBitmap(drawable: Drawable?): Bitmap? {
+            if (drawable == null) return null
+            val inner = contentDrawable(drawable)
+            if (inner is BitmapDrawable) return inner.bitmap
+            return runCatching {
+                inner.javaClass.getMethod("getBitmap").invoke(inner) as? Bitmap
+            }.getOrNull()
+        }
+
+        /** 提取真实封面宽高：优先解包后的位图尺寸，缺失时回退 intrinsicWidth/Height。 */
+        internal fun drawableDimensions(drawable: Drawable): Pair<Int, Int> =
+            drawableDimensionsInner(drawable, MAX_UNWRAP_DEPTH)
+
+        private fun drawableDimensionsInner(drawable: Drawable, maxDepth: Int): Pair<Int, Int> {
+            val inner = contentDrawable(drawable, maxDepth)
+            val bitmap = if (inner is BitmapDrawable) inner.bitmap else runCatching {
+                inner.javaClass.getMethod("getBitmap").invoke(inner) as? Bitmap
+            }.getOrNull()
+            if (bitmap != null && bitmap.width > 0 && bitmap.height > 0) {
+                return bitmap.width to bitmap.height
+            }
+            return inner.intrinsicWidth to inner.intrinsicHeight
+        }
     }
 
     fun install(): TargetCapabilityInstall {
         val profile = PluginProfiles.find(build.packageName, build.versionName, build.versionCode)
             ?: return TargetCapabilityInstall.Unsupported("No verified artwork layout")
         val names = profile.document.getJSONObject("playerRecovery")
+        val imageIdName = names.getString("imageId")
         val getView = PluginProfiles.method("player-fragment-view")
         val mainType = PluginProfiles.method("player-controller-create-view").declaringClass
         val videoMode = PluginProfiles.field("player-artwork-video-mode")
         val sizeAnimation = PluginProfiles.field("player-artwork-size-animation")
+        val resizeMethod = runCatching { PluginProfiles.method("player-artwork-resize") }.getOrNull()
         val originals = WeakHashMap<View, Pair<Int, Int>>()
         val owners = WeakHashMap<View, WeakReference<Any>>()
+        val syncedSizes = WeakHashMap<View, Pair<Int, Int>>()
         val watches = WeakHashMap<View, ArtworkAspectWatch>()
         val scope = PluginScope()
         val uiHandler = Handler(Looper.getMainLooper())
@@ -49,9 +134,12 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
         fun nativeSize(view: View) {
             val original = originals[view] ?: return
             val params = view.layoutParams ?: return
-            if (params.width == ViewGroup.LayoutParams.MATCH_PARENT && params.height == ViewGroup.LayoutParams.MATCH_PARENT) {
-                params.width = original.first; params.height = original.second; view.layoutParams = params
+            if (params.width != original.first || params.height != original.second) {
+                params.width = original.first
+                params.height = original.second
+                view.layoutParams = params
             }
+            syncedSizes.remove(view)
         }
 
         fun hasTransitionText(view: View): Boolean {
@@ -68,12 +156,11 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
             val card = card(root) ?: return
             val container = card.parent as? ViewGroup ?: return
             val image = card.findViewById<ImageView>(
-                root.resources.getIdentifier(names.getString("imageId"), "id", build.packageName),
+                root.resources.getIdentifier(imageIdName, "id", build.packageName),
             ) ?: return
-            val drawable = image.drawable ?: return
-            val bitmap = (drawable as? BitmapDrawable)?.bitmap
-            val width = bitmap?.width ?: drawable.intrinsicWidth
-            val height = bitmap?.height ?: drawable.intrinsicHeight
+            // 圆角/过渡/图层包装的 intrinsic 尺寸可能是各层最大值（常为正方形），需解包到真实封面。
+            val rawDrawable = image.drawable ?: return
+            val (width, height) = drawableDimensions(rawDrawable)
             if (width <= 0 || height <= 0) return
             val side = minOf(container.width, container.height)
             if (side <= 0) return
@@ -100,6 +187,7 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
             else { targetH = side; targetW = (side * ratio).toInt().coerceAtLeast(1) }
             val cardParams = card.layoutParams ?: return
             if (cardParams.width != targetW || cardParams.height != targetH) {
+                originals.putIfAbsent(card, cardParams.width to cardParams.height)
                 // Hide the incoming cover for the single relayout frame. Otherwise the new
                 // normal square cover is painted inside the old irregular card first and
                 // looks cropped/stretched even though the final card is correct.
@@ -110,16 +198,23 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
                 cardParams.width = targetW
                 cardParams.height = targetH
                 card.layoutParams = cardParams
-                runCatching {
-                    val owner = owners[card]?.get()
-                    val resize = PluginProfiles.method("player-artwork-resize")
-                    // The host's player-artwork-resize call cancels its own AutoMix cover
-                    // animation. Only resize the card params while host AutoMix is off.
-                    if (!hostAutoMixActive && owner != null && resize.declaringClass.isInstance(owner)) {
-                        resize.invoke(owner, false, android.util.Size(targetW, targetH))
-                    }
-                }
+                syncedSizes.remove(card)
                 MediaRuntime.log("player_artwork: aspect ${width}x$height card=${targetW}x$targetH")
+            }
+            // The host's player-artwork-resize call cancels its own AutoMix cover
+            // animation. Only skip it while that animation is actually running;
+            // track syncedSizes so delayed owner readiness or post-transition passes still sync once.
+            val owner = owners[card]?.get()
+            val targetSize = targetW to targetH
+            if (shouldResizeHost(hostAutoMixActive, hostTransitionActive) &&
+                owner != null &&
+                resizeMethod != null &&
+                resizeMethod.declaringClass.isInstance(owner) &&
+                syncedSizes[card] != targetSize) {
+                runCatching {
+                    resizeMethod.invoke(owner, false, android.util.Size(targetW, targetH))
+                    syncedSizes[card] = targetSize
+                }
             }
             val imageParams = image.layoutParams ?: return
             // FIT_CENTER preserves the cover's aspect while the card is transitioning
@@ -145,6 +240,8 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
                 hostTransitionActive = true
                 return
             }
+            // 过渡文案已消失即过渡结束；立即复位，避免 250ms 监视器尚未复位时 resize 被跳过。
+            hostTransitionActive = false
             // Always follow the actual ImageView drawable. Changing the card from
             // MediaSession metadata happens before the host starts its cover animation and
             // cancels that animation; it also races with the preloaded next track.
@@ -173,7 +270,10 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
         scope.onClose { uiHandler.removeCallbacks(hostTransitionMonitor) }
 
         fun watchAspect(root: View) {
-            if (watches[root]?.root === root) return
+            watches[root]?.takeIf { it.root === root }?.let {
+                it.attach()
+                return
+            }
             val watch = ArtworkAspectWatch(root, ::applyAspect)
             watches[root] = watch
             watch.attach()
@@ -189,27 +289,27 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
                 nativeSize(card); return
             }
             val params = card.layoutParams ?: return
-            if (params.width != ViewGroup.LayoutParams.WRAP_CONTENT || params.height != ViewGroup.LayoutParams.WRAP_CONTENT) return
             originals.putIfAbsent(card, params.width to params.height)
-            // Preserve G0.P's absolute play/pause scale. Match the native artwork slot,
-            // including its density, before shared elements are captured.
-            params.width = ViewGroup.LayoutParams.MATCH_PARENT
-            params.height = ViewGroup.LayoutParams.MATCH_PARENT
-            card.layoutParams = params
-            watchAspect(root)
+            if (decidePrepareLayout(params.width, params.height) == PrepareLayoutAction.EXPAND_TO_MATCH_PARENT) {
+                // Preserve G0.P's absolute play/pause scale. Match the native artwork slot,
+                // including its density, before shared elements are captured.
+                params.width = ViewGroup.LayoutParams.MATCH_PARENT
+                params.height = ViewGroup.LayoutParams.MATCH_PARENT
+                card.layoutParams = params
+                MediaRuntime.log("player_artwork: cover measurement follows native container; playback scale preserved")
+            }
             applyAspect(root)
-            MediaRuntime.log("player_artwork: cover measurement follows native container; playback scale preserved")
         }
         try {
             runCatching {
                 val imageChanged = ImageView::class.java.getDeclaredMethod(
-                    "setImageDrawable", android.graphics.drawable.Drawable::class.java,
+                    "setImageDrawable", Drawable::class.java,
                 )
                 MediaRuntime.observeMethod(imageChanged, object : PluginMethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val image = param.thisObject as? ImageView ?: return
                         val entry = runCatching { image.resources.getResourceEntryName(image.id) }.getOrNull()
-                        if (entry != "artwork_image") return
+                        if (entry != imageIdName) return
                         image.post { if (scope.isActive) applyAspect(image.rootView) }
                     }
                 }, scope)
@@ -238,7 +338,7 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
                 watches.values.forEach { runCatching { it.close() } }
                 watches.clear()
                 originals.keys.toList().forEach(::nativeSize)
-                originals.clear(); owners.clear()
+                originals.clear(); owners.clear(); syncedSizes.clear()
             }
             scope.activate()
             return TargetCapabilityInstall.Active("Native artwork slot measurement restored")
@@ -250,24 +350,34 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
         private val apply: (View) -> Unit,
     ) : ViewTreeObserver.OnPreDrawListener {
         private var observer: ViewTreeObserver? = null
+        private var attachListenerRegistered = false
         private val attachListener = object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) = attach()
-            override fun onViewDetachedFromWindow(v: View) = Unit
+            override fun onViewDetachedFromWindow(v: View) {
+                observer?.takeIf { it.isAlive }?.removeOnPreDrawListener(this@ArtworkAspectWatch)
+                observer = null
+            }
         }
         fun attach() {
-            if (!root.isAttachedToWindow) {
-                runCatching { root.addOnAttachStateChangeListener(attachListener) }
-                return
+            if (!attachListenerRegistered) {
+                runCatching {
+                    root.addOnAttachStateChangeListener(attachListener)
+                    attachListenerRegistered = true
+                }
             }
+            if (!root.isAttachedToWindow) return
             val tree = root.viewTreeObserver ?: return
-            if (tree === observer) return
+            if (tree === observer && tree.isAlive) return
             observer?.takeIf { it.isAlive }?.removeOnPreDrawListener(this)
             observer = tree
             tree.addOnPreDrawListener(this)
         }
         override fun onPreDraw(): Boolean { apply(root); return true }
         fun close() {
-            runCatching { root.removeOnAttachStateChangeListener(attachListener) }
+            if (attachListenerRegistered) {
+                runCatching { root.removeOnAttachStateChangeListener(attachListener) }
+                attachListenerRegistered = false
+            }
             observer?.takeIf { it.isAlive }?.removeOnPreDrawListener(this)
             observer = null
         }

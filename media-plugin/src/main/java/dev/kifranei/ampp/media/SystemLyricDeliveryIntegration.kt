@@ -52,6 +52,8 @@ internal class SystemLyricDeliveryIntegration(
     private val state = LyriconSongState { updated ->
         song = updated
         lastLineKey = null
+        // SuperLyric 以整首歌词为单位投递，曲目/歌词变化时 publish 一次。
+        if (options.superLyric) runCatching { superLyric.onSong(songMeta, updated) }
         publish(force = true)
     }
 
@@ -239,8 +241,17 @@ internal class SystemLyricDeliveryIntegration(
 
             val parts = buildList {
                 if (options.meizuTicker) add("魅族Ticker")
-                if (options.superLyric) add(if (superLyric.isAvailable()) "SuperLyric" else "SuperLyric(未安装)")
-                if (options.lyricGetter) add(if (lyricGetter.isAvailable()) "LyricGetter" else "LyricGetter(未安装)")
+                // 区分「SDK 未随插件加载」与「接收端服务未就绪/未安装」。
+                if (options.superLyric) add(when {
+                    !superLyric.isSdkLoaded() -> "SuperLyric(SDK 未加载)"
+                    !superLyric.isServiceReady() -> "SuperLyric(接收端服务未就绪/未安装)"
+                    else -> "SuperLyric"
+                })
+                if (options.lyricGetter) add(when {
+                    !lyricGetter.isSdkLoaded() -> "LyricGetter(SDK 未加载)"
+                    !lyricGetter.isReceiverReady() -> "LyricGetter(接收端未就绪/未安装)"
+                    else -> "LyricGetter"
+                })
             }
             TargetCapabilityInstall.Active("系统歌词投递已接入：${parts.joinToString("、")}")
                 .also { result = it }
