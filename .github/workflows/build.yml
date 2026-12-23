@@ -1,0 +1,93 @@
+name: Build Media Plugin
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17 and Gradle cache
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Install Android 37 SDK components
+        run: |
+          SDKMANAGER="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-37.0" "platforms;android-37.2" "build-tools;37.0.0"
+
+      - name: Run unit tests and build plugin ZIP
+        run: |
+          chmod +x gradlew
+          ./gradlew :media-plugin:testDebugUnitTest :media-plugin:pluginZip --no-daemon --no-configuration-cache
+
+      - name: Verify pinned SDK references
+        run: python3 scripts/verify-sdk.py
+
+      - name: Verify plugin ZIP and generate SHA-256
+        id: package
+        shell: bash
+        run: |
+          shopt -s nullglob
+          zips=(media-plugin/build/dist/ampp-media-integrations-*.zip)
+          if [ "${#zips[@]}" -ne 1 ]; then
+            echo "Expected exactly 1 plugin ZIP, found ${#zips[@]}: ${zips[*]}" >&2
+            exit 1
+          fi
+          ZIP_PATH="${zips[0]}"
+          python3 scripts/verify-media-plugin.py "$ZIP_PATH"
+          ZIP_DIR="$(dirname "$ZIP_PATH")"
+          ZIP_NAME="$(basename "$ZIP_PATH")"
+          SHA_NAME="${ZIP_NAME}.sha256"
+          (cd "$ZIP_DIR" && sha256sum "$ZIP_NAME" > "$SHA_NAME")
+          echo "zip_path=$ZIP_PATH" >> "$GITHUB_OUTPUT"
+          echo "sha_path=${ZIP_DIR}/${SHA_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ampp-media-integrations
+          if-no-files-found: error
+          path: |
+            ${{ steps.package.outputs.zip_path }}
+            ${{ steps.package.outputs.sha_path }}
+
+      - name: Upload release assets
+        if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          ZIP_PATH: ${{ steps.package.outputs.zip_path }}
+          SHA_PATH: ${{ steps.package.outputs.sha_path }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP_PATH" "$SHA_PATH" --clobber
+          else
+            gh release create "$TAG" "$ZIP_PATH" "$SHA_PATH" --title "$TAG" --generate-notes
+          fi

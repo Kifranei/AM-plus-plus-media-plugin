@@ -749,6 +749,10 @@ private val CONTENT_DOWNLOAD_BADGE_TEXT = setOf("", "e", "c", "explicit", "clean
 internal fun normalizeContentDownloadTitle(value: String) = value.filter { it.code !in 0x202a..0x202e && it.code !in 0x2066..0x2069 }
     .trim().replace(Regex("\\s+"), " ")
 
+/** 仅在采样快照非空且与上次不同时输出 anchor_probe，避免专辑页 500ms 轮询重复刷屏。 */
+internal fun shouldEmitContentDownloadAnchorProbe(previous: List<String>?, current: List<String>): Boolean =
+    current.isNotEmpty() && current != previous
+
 /** Uses native semantic/layout objects only for positioning, without injecting foreign Compose code. */
 internal class ContentDownloadComposeAnchor(private val contracts: ContentDownloadContracts) {
     private var owner: View? = null
@@ -763,6 +767,7 @@ internal class ContentDownloadComposeAnchor(private val contracts: ContentDownlo
     private var looseReported = false
     private var badgeReported = false
     private var badgeNodes: List<Any> = emptyList()
+    private var lastProbeSnapshot: List<String>? = null
     /** Title bounds before badge adjustment, so the caller can fall back when the badge-adjusted spot does not fit. */
     var unadjusted: ContentDownloadBounds? = null
 
@@ -779,6 +784,7 @@ internal class ContentDownloadComposeAnchor(private val contracts: ContentDownlo
         var looseOwner: View? = null; var looseNode: Any? = null; var looseGlyphs: ContentDownloadGlyphGeometry? = null
         var looseBest: ContentDownloadAnchorCandidate? = null; var looseText: String? = null
         val texts = ArrayList<String>(); var owners = 0; var nodeTotal = 0; var capped = false
+        val probeSnapshot = ArrayList<String>(12)
         val views = ArrayDeque<View>(); views.add(root)
         val badgeCandidates = ArrayList<Pair<View, Any>>()
         var visited = 0
@@ -798,7 +804,7 @@ internal class ContentDownloadComposeAnchor(private val contracts: ContentDownlo
                 val current = nodes.removeFirst()
                 if (!seen.add(current)) continue
                 val properties = semanticsProperties(current)
-                if (nodeTotal <= 12) MediaRuntime.log("anchor_probe node=$nodeTotal cls=${current.javaClass.name} props=${properties.keys} text=${properties["Text"]?.javaClass?.name}")
+                if (nodeTotal <= 12) probeSnapshot.add("node=$nodeTotal cls=${current.javaClass.name} props=${properties.keys} text=${properties["Text"]?.javaClass?.name}")
                 val text = properties["Text"] as? List<*>
                 val plain = text?.joinToString("") { element -> contracts.call("content-download-annotated-text", element) as? String ?: (element as? String).orEmpty() }
                 val match = if (plain != null) contentDownloadTitleMatch(plain, title) else 0
@@ -823,6 +829,10 @@ internal class ContentDownloadComposeAnchor(private val contracts: ContentDownlo
                 }
                 (contracts.call("content-download-semantics-children", current, true, false) as? List<*>)?.take(512)?.filterNotNull()?.forEach(nodes::add)
             }
+        }
+        if (shouldEmitContentDownloadAnchorProbe(lastProbeSnapshot, probeSnapshot)) {
+            lastProbeSnapshot = probeSnapshot
+            probeSnapshot.forEach { MediaRuntime.log("anchor_probe $it") }
         }
         if (foundNode == null && looseNode != null) {
             foundOwner = looseOwner; foundNode = looseNode; foundGlyphs = looseGlyphs
