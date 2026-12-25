@@ -3,6 +3,7 @@ package dev.kifranei.ampp.media
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.os.Build
 import android.widget.Toast
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -173,10 +174,9 @@ internal fun MiuixSettingsPage(
                             title = text.playerGlass,
                             summary = text.playerGlassDescription,
                         )
-                        if (supported("playerGlass")) GlassDropdownPreference(
+                        if (supported("playerGlass")) SettingsDropdownPreference(
                             items = styleLabels,
                             selectedIndex = currentStyleIndex,
-                            backdrop = null,
                             title = text.popupGlassStyle,
                             summary = text.popupGlassStyleDescription,
                             onSelectedIndexChange = { index ->
@@ -186,10 +186,9 @@ internal fun MiuixSettingsPage(
                                 }
                             },
                         )
-                        GlassDropdownPreference(
+                        SettingsDropdownPreference(
                             items = monetLabels,
                             selectedIndex = currentMonetIndex,
-                            backdrop = null,
                             title = text.monetCoverColor,
                             summary = text.monetCoverColorDescription,
                             onSelectedIndexChange = { index ->
@@ -269,10 +268,9 @@ internal fun MiuixSettingsPage(
                             title = text.enableAutoTransition,
                             summary = text.autoTransitionDescription,
                         )
-                        if (supported("autoTransition")) GlassDropdownPreference(
+                        if (supported("autoTransition")) SettingsDropdownPreference(
                             items = durationLabels,
                             selectedIndex = currentDurationIndex,
-                            backdrop = null,
                             enabled = state.autoTransition,
                             title = text.autoTransitionDuration,
                             summary = text.autoTransitionDurationDescription,
@@ -370,6 +368,55 @@ internal fun MiuixSettingsPage(
                 }
             }
         }
+    }
+}
+
+internal const val COMPOSE_COMPUTED_STATE_CLASS = "androidx.compose.runtime.ComputedStateKt"
+
+private object MiuixSettingsPageProbe
+
+/** 检测宿主 Compose 运行时是否提供 `ComputedStateKt`，缺失时避免触发 GlassDropdownPopup 的 NoClassDefFoundError。 */
+internal fun isComposeComputedStateAvailable(
+    classLoader: ClassLoader? = MiuixSettingsPageProbe::class.java.classLoader,
+): Boolean = runCatching {
+    Class.forName(COMPOSE_COMPUTED_STATE_CLASS, false, classLoader)
+}.isSuccess
+
+/** Android 13+ 且宿主提供 `ComputedStateKt` 时才使用液态玻璃下拉框，否则回退至无该依赖的 OverlayDropdownPreference。 */
+internal fun canUseGlassDropdown(
+    sdkInt: Int = Build.VERSION.SDK_INT,
+    hasComputedState: () -> Boolean = ::isComposeComputedStateAvailable,
+): Boolean = sdkInt >= Build.VERSION_CODES.TIRAMISU && hasComputedState()
+
+@Composable
+private fun SettingsDropdownPreference(
+    items: List<String>,
+    selectedIndex: Int,
+    title: String,
+    summary: String? = null,
+    enabled: Boolean = true,
+    onSelectedIndexChange: (Int) -> Unit,
+) {
+    val useGlass = remember { canUseGlassDropdown() }
+    if (useGlass) {
+        GlassDropdownPreference(
+            items = items,
+            selectedIndex = selectedIndex,
+            backdrop = null,
+            enabled = enabled,
+            title = title,
+            summary = summary,
+            onSelectedIndexChange = onSelectedIndexChange,
+        )
+    } else {
+        OverlayDropdownPreference(
+            items = items,
+            selectedIndex = selectedIndex,
+            enabled = enabled,
+            title = title,
+            summary = summary,
+            onSelectedIndexChange = onSelectedIndexChange,
+        )
     }
 }
 
