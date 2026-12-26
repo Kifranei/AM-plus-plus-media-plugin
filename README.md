@@ -15,6 +15,7 @@
 | 7.0.1 / 1622、7.0.3 / 1626 | 完整媒体功能 profile；Monet 使用资源名自校验契约（缺少资源时 fail-open） |
 | 7.1.0-beta / 1629 | 全部功能已适配：1629 是一次大规模重新混淆，全部方法/字段契约已按 1629 APKM 的 DEX 逐项重映射并静态验证（106 项方法 + 43 项字段契约全部命中；profile 内验证证据 191/191 通过）。分享流程与 TTML 加载捕获在 1629 被重构，插件捕获逻辑已相应重写；静态证据齐全但仍需真机运行确认 |
 | 7.1.0-beta / 1631 | 全部媒体功能已适配并在真机验证：队列 AutoMix 总开关、宿主/插件自动过渡互斥接管、异形封面比例、手动切歌封面溶解、专辑下载按钮取色均正常 |
+| 7.1.0 / 1635 | 全部媒体功能已适配，上游在 Pixel 8 Pro / Android 17 真机验证（PR #16）：播放页、动态封面视频、音量条、词幕、共享/下载、液态玻璃、莫奈取色与自动过渡。本 fork 的队列 ∞ 总开关与宿主/插件互斥接管仍需在 1635 真机复测 |
 
 ## 功能
 
@@ -49,7 +50,7 @@
 ```powershell
 .\gradlew.bat :media-plugin:testDebugUnitTest :media-plugin:lintDebug :media-plugin:pluginZip
 python -B scripts/verify-sdk.py
-python -B scripts/verify-media-plugin.py media-plugin/build/dist/ampp-media-integrations-1.4.0.zip
+python -B scripts/verify-media-plugin.py media-plugin/build/dist/ampp-media-integrations-1.4.2.zip
 ```
 
 Linux/macOS 使用 `./gradlew`。产物位于 `media-plugin/build/dist/`。

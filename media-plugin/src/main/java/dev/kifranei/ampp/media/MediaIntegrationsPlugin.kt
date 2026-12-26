@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** SDK v1 entry; registration, resources and configuration belong to this ZIP. */
 /** Shown in diagnostics; kept in sync with media-plugin/plugin.json by PluginProfileSelectionTest. */
-internal const val PLUGIN_BUILD = "1.4.2/24"
+internal const val PLUGIN_BUILD = "1.4.8/30"
 
 class MediaIntegrationsPlugin : AmppPlugin() {
     private lateinit var runtime: PluginContext
@@ -23,6 +23,21 @@ class MediaIntegrationsPlugin : AmppPlugin() {
         Thread(runnable, "AM media plugin settings").apply { isDaemon = true }
     }
     private val status = ArrayList<String>()
+    private var standaloneHost = false
+
+    /** AM++ 1.7.6+ replaces the expanded player with its own Compose player. Native player-view hooks are not applicable there. */
+    private fun detectStandaloneHost(hostLoader: ClassLoader): Boolean {
+        val classes = listOf(
+            "dev.amenhancer.player.StandalonePlayerRoot",
+            "dev.amenhancer.player.StandalonePlayerRootKt",
+            "dev.amenhancer.module.hook.StandalonePlayerSession",
+        )
+        val loaders = listOf(hostLoader, PluginContext::class.java.classLoader, javaClass.classLoader).filterNotNull().distinct()
+        return classes.any { name ->
+            loaders.any { loader -> runCatching { Class.forName(name, false, loader) }.isSuccess }
+        }
+    }
+
     override fun onLoad(context: PluginContext) {
         runtime = context
         MediaRuntime.context = context
@@ -38,7 +53,6 @@ class MediaIntegrationsPlugin : AmppPlugin() {
         MediaDiag.start(runCatching { context.dataDirectory }.getOrNull(), hostBuild, PluginProfiles.selectedAsset ?: "?", PLUGIN_BUILD)
         store = MediaSettingsStore(context.dataDirectory)
         configured = store.read()
-        PopupGlassStyle.current = configured.popupGlassStyle
         context.onClose { writer.shutdown() }
         // Resolve contracts before any capability registers; all host knowledge stays in this ZIP.
         // A profile without these contracts only loses Lyricon (its install reports Unsupported); never the whole plugin.
@@ -60,6 +74,11 @@ class MediaIntegrationsPlugin : AmppPlugin() {
         }
         val loader = runtime.hostClassLoader
         val build = TargetBuild(runtime.hostPackageName, runtime.hostVersionName, runtime.hostVersionCode)
+        standaloneHost = detectStandaloneHost(loader)
+        FileLogger.log("HOST_COMPAT", "standalonePlayer=$standaloneHost host=${runtime.hostVersionName}/${runtime.hostVersionCode}")
+        if (standaloneHost) {
+            status += "AM++ 1.7.6 独立播放器: 播放器内旧增强已停用，保留内容下载与分享"
+        }
         val text = MediaSettingsText.forLanguage(app.resources.configuration.locales[0].language)
         // Contract self-check off the main thread: one log line lists every profile symbol this host lacks.
         Thread({
@@ -87,13 +106,13 @@ class MediaIntegrationsPlugin : AmppPlugin() {
                 }
             } finally { MediaDiag.capability = null }
         }
-        install(text.monetCoverColor, configured.monetMode.isEnabled && PluginProfiles.supports("monet"), "shared:applemusic-monet-cover-color") {
+        install(text.monetCoverColor, !standaloneHost && configured.monetMode.isEnabled && PluginProfiles.supports("monet"), "shared:applemusic-monet-cover-color") {
             MonetIntegration(runtime, configured.monetMode).install()
         }
-        install("Player artwork recovery", PluginProfiles.supports("playerRecovery"), "shared:applemusic-player-artwork-measurement") {
+        install("Player artwork recovery", !standaloneHost && PluginProfiles.supports("playerRecovery"), "shared:applemusic-player-artwork-measurement") {
             PlayerArtworkRecovery(build).install()
         }
-        install("Player background recovery", PluginProfiles.supports("playerRecovery"), "shared:applemusic-player-background-recovery") {
+        install("Player background recovery", !standaloneHost && PluginProfiles.supports("playerRecovery"), "shared:applemusic-player-background-recovery") {
             PlayerBackgroundRecovery(build).install()
         }
         var downloads: ContentDownloadsIntegration? = null
@@ -106,10 +125,10 @@ class MediaIntegrationsPlugin : AmppPlugin() {
             }
             result
         }
-        install("Player TTML download", downloads != null && PluginProfiles.supports("contentDownloads"), "shared:applemusic-player-ttml-download") {
+        install("Player TTML download", !standaloneHost && downloads != null && PluginProfiles.supports("contentDownloads"), "shared:applemusic-player-ttml-download") {
             PlayerContentDownloadsIntegration(build, checkNotNull(downloads)).install()
         }
-        install(text.lyricon, configured.lyricon && PluginProfiles.supports("lyricon"), "shared:applemusic-lyricon-provider") {
+        install(text.lyricon, !standaloneHost && configured.lyricon && PluginProfiles.supports("lyricon"), "shared:applemusic-lyricon-provider") {
             LyriconIntegration(app, loader, build, CurrentSongCache()).install()
         }
         val systemLyricOptions = SystemLyricDeliveryIntegration.Options(
@@ -117,45 +136,20 @@ class MediaIntegrationsPlugin : AmppPlugin() {
             superLyric = configured.superLyric,
             lyricGetter = configured.lyricGetter,
         )
-        install(text.systemLyricDelivery, systemLyricOptions.anyEnabled && PluginProfiles.supports("systemLyricDelivery"), "shared:applemusic-system-lyric-delivery") {
+        install(text.systemLyricDelivery, !standaloneHost && systemLyricOptions.anyEnabled && PluginProfiles.supports("systemLyricDelivery"), "shared:applemusic-system-lyric-delivery") {
             SystemLyricDeliveryIntegration(app, loader, build, systemLyricOptions).install()
         }
-        install(text.iosControls, configured.iosControls && PluginProfiles.supports("iosControls"), "shared:applemusic-player-output-button") {
+        install(text.iosControls, !standaloneHost && configured.iosControls && PluginProfiles.supports("iosControls"), "shared:applemusic-player-output-button") {
             IosMediaControls(app, loader, build).install()
         }
         install(text.sharing, configured.sharing && PluginProfiles.supports("sharing"), "shared:applemusic-lyric-share-image") {
             CardSharingFeature().install(CardSharingIntegration(app, loader, build))
         }
-        install(text.qualityGlass, configured.playerGlass && PluginProfiles.supports("playerGlass"), "shared:applemusic-quality-disclosure") {
-            AudioQualityGlassFeature().install(AudioQualityIntegration(app, build))
-        }
-        install(text.moreGlass, configured.playerGlass && PluginProfiles.supports("playerGlass"), "shared:applemusic-player-more-menu") {
-            PlayerMoreMenuIntegration(build, downloads).install()
-        }
-        install(text.confirmationGlass, configured.playerGlass && PluginProfiles.supports("playerGlass"), "shared:applemusic-delete-confirmation") {
-            PlayerDialogsIntegration(build, confirmation = true, sleep = false).install()
-        }
-        install(text.sleepGlass, configured.playerGlass && PluginProfiles.supports("playerGlass"), "shared:applemusic-sleep-timer") {
-            PlayerDialogsIntegration(build, confirmation = false, sleep = true).install()
-        }
-        // OPlus ROMs (ColorOS / realme UI / OxygenOS) ship a larger default DPI that breaks the volume bar.
-        if (configured.volumeBar && OplusRomDetector.current) {
-            status += "${text.volumeBar}: ${text.volumeBarOplusUnsupported}"
-            MediaRuntime.log("${text.volumeBar}: force-disabled on OPlus ROM", null)
-        } else install(text.volumeBar, configured.volumeBar && PluginProfiles.supports("volumeBar"), "shared:applemusic-player-volume") {
-            PlayerVolumeIntegration(build).install()
-        }
-        install(text.playerAppearance, (configured.playerHandle || configured.systemCorners) && PluginProfiles.supports("playerAppearance"), "shared:applemusic-player-page-chrome") {
-            PlayerPageChromeIntegration(build, configured.playerHandle, configured.systemCorners).install()
-        }
-        install(text.autoTransition, configured.autoTransition && PluginProfiles.supports("autoTransition"), "shared:applemusic-auto-transition") {
-            AutoTransitionIntegration(build, loader,
-                enabled = { store.read().autoTransition },
-                defaultDurationSec = { store.read().autoTransitionDuration },
-                speedMatch = { store.read().autoTransitionSpeedMatch },
-                animate = { store.read().autoTransitionAnimate },
-            ).install()
-        }
+        // Liquid-glass player UI and glass dialog styles were removed. These four
+        // capabilities (quality dialog, More menu, delete confirmation, sleep timer)
+        // stay uninstalled even if an old settings.json still has playerGlass=true.
+        // Auto transition, liquid-glass player UI, player drag handle, system-corner chrome
+        // and the volume bar are removed in this fork. Old settings.json values are ignored.
         runCatching {
             FileLogger.init(app)
         }
@@ -176,15 +170,11 @@ class MediaIntegrationsPlugin : AmppPlugin() {
         val text = MediaSettingsText.forLanguage(context.resources.configuration.locales[0].language)
         val initial = store.read()
         fun persist(next: MediaSettings) {
-            val previousAutoTransition = store.read().autoTransition
             writer.execute {
                 val result = runCatching { store.write(next) }
                 Handler(Looper.getMainLooper()).post {
                     if (closed.get()) return@post
                     result.onSuccess {
-                        if (next.autoTransition != previousAutoTransition) {
-                            AutoTransitionIntegration.onSettingsChanged(next.autoTransition)
-                        }
                         Toast.makeText(context, text.saved, Toast.LENGTH_SHORT).show()
                     }.onFailure {
                         Toast.makeText(context, text.saveFailed, Toast.LENGTH_SHORT).show()
@@ -201,8 +191,10 @@ class MediaIntegrationsPlugin : AmppPlugin() {
                         initial = initial,
                         hostVersionCode = runtime.hostVersionCode.toInt(),
                         oplusUnsupported = OplusRomDetector.current,
-                        featureSupport = listOf("lyricon", "systemLyricDelivery", "iosControls", "playerGlass", "playerAppearance",
-                            "volumeBar", "sharing", "contentDownloads", "autoTransition", "monet")
+                        featureSupport = (if (standaloneHost) listOf("sharing", "contentDownloads") else listOf(
+                            "lyricon", "systemLyricDelivery", "iosControls",
+                            "sharing", "contentDownloads", "monet"
+                        ))
                             .associateWith(PluginProfiles::supports),
                         status = ArrayList(status),
                         onPersist = ::persist,

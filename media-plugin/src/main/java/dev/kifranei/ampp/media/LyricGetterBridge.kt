@@ -1,23 +1,18 @@
 package dev.kifranei.ampp.media
 
 import android.content.Context
-import cn.lyric.getter.api.API
-import cn.lyric.getter.api.data.ExtraData
 
 /**
  * Lyric Getter API bridge adapted from Halcyon's LyricGetterBridge.
- * 直接使用打包进 code.jar 的 Lyric-Getter-Api：`API.sendLyric(String, ExtraData)` / `clearLyric()`
- * 为空实现，由 Lyric Getter 模块 Hook 后转发；`hasEnable` 仅在模块已接管时为 true。
- * 所有调用保持 runCatching 兜底，fail-open。
+ * Loaded by reflection so the plugin ZIP never bundles cn.lyric.getter; fail-open when absent.
  */
-internal class LyricGetterBridge internal constructor(private val packageName: String) : LiveLyricSink {
-    constructor(context: Context) : this(context.packageName)
-
+internal class LyricGetterBridge(context: Context) : LiveLyricSink {
+    private val packageName = context.packageName
     @Volatile private var enabled = false
     private var lastPayload: String? = null
-    private val api: API? = runCatching { API() }
-        .onFailure { MediaRuntime.log("Lyric Getter API init failed", it) }
-        .getOrNull()
+    private val api: Any? = runCatching {
+        Class.forName("cn.lyric.getter.api.API").getDeclaredConstructor().newInstance()
+    }.getOrNull()
 
     fun setEnabled(value: Boolean) {
         enabled = value
@@ -25,11 +20,7 @@ internal class LyricGetterBridge internal constructor(private val packageName: S
         if (!value) clearLyric()
     }
 
-    /** SDK 类是否已随插件加载。 */
-    fun isSdkLoaded(): Boolean = api != null
-
-    /** Lyric Getter 模块是否已 Hook 本进程的 API（接收端就绪）。 */
-    fun isReceiverReady(): Boolean = api?.let { runCatching { it.hasEnable }.getOrDefault(false) } == true
+    fun isAvailable(): Boolean = api != null
 
     override fun onLyric(song: LiveLyricSongMeta?, line: LiveLyricLine?, positionMs: Long, playing: Boolean) {
         if (!enabled) return
@@ -48,13 +39,14 @@ internal class LyricGetterBridge internal constructor(private val packageName: S
         if (payload == lastPayload) return
         lastPayload = payload
         runCatching {
-            val extra = ExtraData().apply {
-                packageName = this@LyricGetterBridge.packageName
-                base64Icon = ""
-                useOwnMusicController = false
-                delay = (line.endMs - line.beginMs).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
-            }
-            receiver.sendLyric(text, extra)
+            val extraClass = Class.forName("cn.lyric.getter.api.data.ExtraData")
+            val extra = extraClass.getDeclaredConstructor().newInstance()
+            runCatching { extraClass.getMethod("setPackageName", String::class.java).invoke(extra, packageName) }
+            runCatching { extraClass.getMethod("setBase64Icon", String::class.java).invoke(extra, "") }
+            runCatching { extraClass.getMethod("setUseOwnMusicController", Boolean::class.javaPrimitiveType).invoke(extra, false) }
+            val delay = (line.endMs - line.beginMs).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+            runCatching { extraClass.getMethod("setDelay", Int::class.javaPrimitiveType).invoke(extra, delay) }
+            receiver.javaClass.getMethod("sendLyric", String::class.java, extraClass).invoke(receiver, text, extra)
         }.onFailure {
             MediaRuntime.log("Lyric Getter send failed", it)
             lastPayload = null
@@ -64,7 +56,7 @@ internal class LyricGetterBridge internal constructor(private val packageName: S
     fun clearLyric() {
         lastPayload = null
         val receiver = api ?: return
-        runCatching { receiver.clearLyric() }
+        runCatching { receiver.javaClass.getMethod("clearLyric").invoke(receiver) }
     }
 
     private fun String.isMusicSymbolOnly(): Boolean =

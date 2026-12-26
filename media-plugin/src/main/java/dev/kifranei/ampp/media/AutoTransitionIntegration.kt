@@ -126,16 +126,16 @@ internal class AutoTransitionIntegration(
     private fun applyHostSuppression(suppress: Boolean) {
         hostSuppressed = suppress
         PlayerArtworkRecovery.hostAutoMixActive = suppress
-        // Total auto-transition switch: host ON -> plugin OFF; host OFF -> plugin
-        // automatically takes over. The queue pill stays lit in both cases.
-        val next = !suppress
+        val current = if (runtimeEnabled) AutoMixEngine.PLUGIN else AutoMixEngine.OFF
+        val engine = AutoMixRouting.onHostChanged(suppress, current)
+        val next = engine == AutoMixEngine.PLUGIN
         runtimeEnabled = next
         runCatching {
             val store = MediaSettingsStore(MediaRuntime.context.dataDirectory)
             store.write(store.read().copy(autoTransition = next))
         }
-        if (suppress) {
-            AutoTransitionUi.refreshEnabledState(true)
+        AutoTransitionUi.refreshEnabledState(engine != AutoMixEngine.OFF)
+        if (engine != AutoMixEngine.PLUGIN) {
             AutoTransitionProgressBar.setTransitionActive(false)
             AutoMixEqualizer.stop()
             coverHoldRunnable?.let { coverHoldHandler.removeCallbacks(it) }
@@ -143,22 +143,25 @@ internal class AutoTransitionIntegration(
             coverOverlay = null
             coverOverlayView?.let { overlay -> (overlay.parent as? android.view.ViewGroup)?.removeView(overlay) }
             coverOverlayView = null
-        } else {
-            AutoTransitionUi.refreshEnabledState(true)
         }
-        // Turning host AutoMix off leaves Apple's crossfade state at OFF. Re-enable the
-        // automatic state when the plugin takes over, otherwise none of the transition
-        // hooks ever fire even though runtimeEnabled is true.
+        // Host ON suppresses the plugin engine. Host OFF no longer turns the plugin on:
+        // that silent takeover is what made auto transition reappear after a restart.
+        // A late OFF echo while the plugin engine is already running still keeps it on.
         runCatching { applyCrossfadeState(next) }
-        FileLogger.log("AUTO_TRANSITION", "host AutoMix=$suppress -> plugin runtime=$next (total pill=true)")
-        flog("host AutoMix=${if (suppress) "ON -> plugin auto transition disabled" else "OFF -> restored=$next"}")
+        FileLogger.log("AUTO_TRANSITION", "host AutoMix=$suppress -> engine=$engine runtime=$next")
+        flog(when {
+            suppress -> "host AutoMix=ON -> plugin auto transition disabled"
+            next -> "host AutoMix=OFF -> restored=true"
+            else -> "host AutoMix=OFF -> stay OFF (no plugin takeover)"
+        })
     }
 
     private fun applySettingsEnabled(next: Boolean) {
         hostSuppressed = false
         PlayerArtworkRecovery.hostAutoMixActive = false
-        runtimeEnabled = next
-        AutoTransitionUi.refreshEnabledState(next)
+        val engine = AutoMixRouting.onPluginSwitch(next)
+        runtimeEnabled = engine == AutoMixEngine.PLUGIN
+        AutoTransitionUi.refreshEnabledState(engine != AutoMixEngine.OFF)
         ignoreHostEcho = true
         // Plugin and host AutoMix are mutually exclusive: enabling the plugin disables
         // the host AutoMix, never enables both.
@@ -180,7 +183,8 @@ internal class AutoTransitionIntegration(
             instance = this
             hostSuppressed = HostAutoMix.isEnabled(MediaRuntime.context.application)
             PlayerArtworkRecovery.hostAutoMixActive = hostSuppressed
-            runtimeEnabled = enabled() && !hostSuppressed
+            val initialEngine = AutoMixRouting.initial(hostSuppressed, enabled())
+            runtimeEnabled = initialEngine == AutoMixEngine.PLUGIN
             if (hostSuppressed) {
                 runCatching {
                     val store = MediaSettingsStore(MediaRuntime.context.dataDirectory)
@@ -210,7 +214,8 @@ internal class AutoTransitionIntegration(
             // whenever host AutoMix is used, so both animations never stack.
             AutoTransitionUi.enabled = hostSuppressed || runtimeEnabled
             AutoTransitionUi.onToggle = { newState ->
-                runtimeEnabled = false
+                val engine = AutoMixRouting.onTotalSwitch(newState)
+                runtimeEnabled = engine == AutoMixEngine.PLUGIN
                 ignoreHostEcho = true
                 runCatching {
                     val store = MediaSettingsStore(MediaRuntime.context.dataDirectory)
@@ -222,6 +227,7 @@ internal class AutoTransitionIntegration(
                 AutoTransitionProgressBar.setTransitionActive(false)
                 AutoMixEqualizer.stop()
                 AutoTransitionUi.refreshEnabledState(newState)
+                FileLogger.log("AUTO_TRANSITION", "total switch -> $newState host=$newState plugin=false persisted=false")
                 flog("UI total auto transition -> $newState (host=$newState plugin=false)")
             }
             val uiInstalled = AutoTransitionUi.install(scope, MediaRuntime.context.application, build.packageName)
@@ -1969,8 +1975,6 @@ private class DjLowPassSweep {
         }
     }
 }
-
-
 
 
 

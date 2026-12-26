@@ -388,13 +388,17 @@ internal class ContentDownloadsIntegration(
             private set
         private var pageTitle = ""
         private var lastStateLog = ""
+        private var lastInkLog = ""
+        private var lastInk: Int? = null
+        private var pendingInk: Int? = null
+        private var pendingInkCount = 0
+        private var titleInkActive = false
         private var removed = false
         private var host: ViewGroup? = null
         private val position = IntArray(2)
         private val button = ImageButton(root.context).apply {
             setImageDrawable(ContentDownloadIcon(Color.WHITE))
-            background = RippleDrawable(ColorStateList.valueOf(Color.argb(48, 128, 128, 128)), null,
-                GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.argb(120, 0, 0, 0)) })
+            background = downloadButtonBackground(Color.WHITE)
             elevation = 0f; visibility = View.GONE
             contentDescription = ContentDownloadUi.download(application.resources.configuration.locales[0].language)
             setOnClickListener {
@@ -441,6 +445,7 @@ internal class ContentDownloadsIntegration(
             val title = (contracts.get(entity, "media-entity-get-title-method") as? String).orEmpty()
             if (id != pageId || title != pageTitle) {
                 pageId = id; pageTitle = title; anchor.clear(); nativeTitle = null; lastGlyphs = null; lastLayoutLookup = 0L
+                lastInk = null; pendingInk = null; pendingInkCount = 0; titleInkActive = false
                 hold.reset()?.let { logAnchor(it) }
                 artistEntry.clear(); artistAnchor.clear()
             }
@@ -482,26 +487,55 @@ internal class ContentDownloadsIntegration(
         }
 
         private fun adaptDownloadInk() {
-            if (kind == ContentDownloadPageKind.ALBUM) {
-                // Album headers expose a native title TextView. Use its actual text ink as
-                // the guaranteed baseline; PixelCopy can fail on some OEM windows.
-                findAlbumTitleView(root, pageTitle)?.let { title ->
-                    val ink = title.currentTextColor
-                    button.setImageDrawable(ContentDownloadIcon(ink))
-                    button.background = RippleDrawable(
-                        ColorStateList.valueOf(Color.argb(48, 128, 128, 128)), null,
-                        GradientDrawable().apply {
-                            shape = GradientDrawable.OVAL
-                            setColor(SurfaceContrast.pillFor(ink))
-                        },
-                    )
+            // Both album and artist headers carry the host's already contrast-adjusted
+            // title text. Prefer that ink and never let a later PixelCopy callback
+            // overwrite it with a sample taken from the artwork/background.
+            val titleInk = runCatching {
+                val title = when (kind) {
+                    ContentDownloadPageKind.ALBUM -> findAlbumTitleView(root, pageTitle)
+                    ContentDownloadPageKind.ARTIST -> {
+                        val id = root.resources.getIdentifier("collection_header_title", "id", build.packageName)
+                        root.findViewById<TextView>(id)?.takeIf {
+                            pageTitle.isBlank() || contentDownloadTitleMatch(it.text.toString(), pageTitle) > 0
+                        } ?: findAlbumTitleView(root, pageTitle)
+                    }
+                }
+                title?.currentTextColor?.takeIf { Color.alpha(it) > 0 }
+            }.getOrNull()
+            if (titleInk != null) {
+                titleInkActive = true
+                pendingInk = null; pendingInkCount = 0
+                applyDownloadInk(titleInk, "title")
+                return
+            }
+            titleInkActive = false
+            val activity = activityOf(root.context) ?: return
+            val sampledPage = pageId
+            SurfaceContrast.sampleAround(activity, button) { ink ->
+                if (removed || closed || titleInkActive || pageId != sampledPage) return@sampleAround
+                val current = lastInk
+                if (current == null || ink == current) {
+                    pendingInk = null; pendingInkCount = 0
+                    if (current == null) applyDownloadInk(ink, "sample")
+                    return@sampleAround
+                }
+                if (ink == pendingInk) pendingInkCount++ else { pendingInk = ink; pendingInkCount = 1 }
+                // A single noisy sample must not flip the icon; require two consecutive ones.
+                if (pendingInkCount >= 2) {
+                    pendingInk = null; pendingInkCount = 0
+                    applyDownloadInk(ink, "sample")
                 }
             }
-            val activity = activityOf(root.context) ?: return
-            SurfaceContrast.sampleBehind(activity, button) { ink ->
-                button.setImageDrawable(ContentDownloadIcon(ink))
-                button.background = RippleDrawable(ColorStateList.valueOf(Color.argb(48, 128, 128, 128)), null,
-                    GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(SurfaceContrast.pillFor(ink)) })
+        }
+
+        private fun applyDownloadInk(ink: Int, source: String) {
+            lastInk = ink
+            button.setImageDrawable(ContentDownloadIcon(ink))
+            button.background = downloadButtonBackground(ink)
+            val key = "$source:${Integer.toHexString(ink)}"
+            if (lastInkLog != key) {
+                lastInkLog = key
+                FileLogger.log("content_download: ink source=$source color=${Integer.toHexString(ink)} kind=$kind title=$pageTitle")
             }
         }
 
@@ -749,10 +783,6 @@ private val CONTENT_DOWNLOAD_BADGE_TEXT = setOf("", "e", "c", "explicit", "clean
 internal fun normalizeContentDownloadTitle(value: String) = value.filter { it.code !in 0x202a..0x202e && it.code !in 0x2066..0x2069 }
     .trim().replace(Regex("\\s+"), " ")
 
-/** 仅在采样快照非空且与上次不同时输出 anchor_probe，避免专辑页 500ms 轮询重复刷屏。 */
-internal fun shouldEmitContentDownloadAnchorProbe(previous: List<String>?, current: List<String>): Boolean =
-    current.isNotEmpty() && current != previous
-
 /** Uses native semantic/layout objects only for positioning, without injecting foreign Compose code. */
 internal class ContentDownloadComposeAnchor(private val contracts: ContentDownloadContracts) {
     private var owner: View? = null
@@ -767,7 +797,6 @@ internal class ContentDownloadComposeAnchor(private val contracts: ContentDownlo
     private var looseReported = false
     private var badgeReported = false
     private var badgeNodes: List<Any> = emptyList()
-    private var lastProbeSnapshot: List<String>? = null
     /** Title bounds before badge adjustment, so the caller can fall back when the badge-adjusted spot does not fit. */
     var unadjusted: ContentDownloadBounds? = null
 
@@ -784,7 +813,6 @@ internal class ContentDownloadComposeAnchor(private val contracts: ContentDownlo
         var looseOwner: View? = null; var looseNode: Any? = null; var looseGlyphs: ContentDownloadGlyphGeometry? = null
         var looseBest: ContentDownloadAnchorCandidate? = null; var looseText: String? = null
         val texts = ArrayList<String>(); var owners = 0; var nodeTotal = 0; var capped = false
-        val probeSnapshot = ArrayList<String>(12)
         val views = ArrayDeque<View>(); views.add(root)
         val badgeCandidates = ArrayList<Pair<View, Any>>()
         var visited = 0
@@ -804,7 +832,7 @@ internal class ContentDownloadComposeAnchor(private val contracts: ContentDownlo
                 val current = nodes.removeFirst()
                 if (!seen.add(current)) continue
                 val properties = semanticsProperties(current)
-                if (nodeTotal <= 12) probeSnapshot.add("node=$nodeTotal cls=${current.javaClass.name} props=${properties.keys} text=${properties["Text"]?.javaClass?.name}")
+                if (nodeTotal <= 12) MediaRuntime.log("anchor_probe node=$nodeTotal cls=${current.javaClass.name} props=${properties.keys} text=${properties["Text"]?.javaClass?.name}")
                 val text = properties["Text"] as? List<*>
                 val plain = text?.joinToString("") { element -> contracts.call("content-download-annotated-text", element) as? String ?: (element as? String).orEmpty() }
                 val match = if (plain != null) contentDownloadTitleMatch(plain, title) else 0
@@ -829,10 +857,6 @@ internal class ContentDownloadComposeAnchor(private val contracts: ContentDownlo
                 }
                 (contracts.call("content-download-semantics-children", current, true, false) as? List<*>)?.take(512)?.filterNotNull()?.forEach(nodes::add)
             }
-        }
-        if (shouldEmitContentDownloadAnchorProbe(lastProbeSnapshot, probeSnapshot)) {
-            lastProbeSnapshot = probeSnapshot
-            probeSnapshot.forEach { MediaRuntime.log("anchor_probe $it") }
         }
         if (foundNode == null && looseNode != null) {
             foundOwner = looseOwner; foundNode = looseNode; foundGlyphs = looseGlyphs
@@ -949,6 +973,19 @@ private fun textViewGlyphBounds(title: TextView, rootPosition: IntArray): Conten
     if (!title.getGlobalVisibleRect(visible) || result.top + rootPosition[1] < visible.top || result.bottom + rootPosition[1] > visible.bottom) return null
     return result.takeIf(ContentDownloadBounds::valid)
 }
+
+/** The contrast pill is the RippleDrawable *content*; a mask alone is never drawn. */
+private fun downloadButtonBackground(ink: Int): RippleDrawable = RippleDrawable(
+    ColorStateList.valueOf(Color.argb(48, 128, 128, 128)),
+    GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(SurfaceContrast.pillFor(ink))
+    },
+    GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(Color.WHITE)
+    },
+)
 
 private class ContentDownloadIcon(color: Int) : Drawable() {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = color; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
