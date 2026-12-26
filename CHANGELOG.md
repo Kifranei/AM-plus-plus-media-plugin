@@ -1,5 +1,13 @@
 # 更新日志 / Changelog
 
+## v1.4.9 / 31
+
+- 合入上游 v1.4.2 之后 main 上的三项改进（此前 1.4.8-beta.1 误用旧文件覆盖）：
+  - SuperLyric / LyricGetter 客户端 SDK 打包进 code.jar，修复系统歌词桥接在未内置 SDK 的宿主环境不可用的问题；
+  - 上游 irregular artwork recovery 修复与 ArtworkAspectDiag 更新；
+  - 设置页下拉框回退：当 Compose `ComputedStateKt` 缺失或 Android < 13 时改用 `OverlayDropdownPreference`，避免 `NoClassDefFoundError`；同时保留本 fork 对液态玻璃开关、自动过渡、把手/圆角/音量条的删除。
+- 保留 1.4.7/1.4.8 的 AM++ 1.7.6 独立播放器兼容检测与精简设置。
+
 ## v1.4.8 / 30
 
 - 移除播放页顶部拖拽把手、跟随系统屏幕圆角、播放页音量条三项功能：设置页删除对应开关，插件不再安装 PlayerPageChromeIntegration 与 PlayerVolumeIntegration；旧 settings.json 中的 player_handle / system_corners / volume_bar 不再生效。

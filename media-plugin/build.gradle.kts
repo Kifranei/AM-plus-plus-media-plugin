@@ -52,6 +52,13 @@ dependencies {
     hostRendering.forEach { compileOnly(it); testImplementation(it) }
     implementation("org.jetbrains.kotlin:kotlin-stdlib:2.4.10")
     implementation("io.github.proify.lyricon:provider:0.1.70")
+    // 系统歌词客户端 SDK：宿主与 AM 进程均不提供，必须打包进 code.jar。
+    // SuperLyricApi 5.0 尚未在 JitPack 发布 tag，暂用 API 相同的 4.0，上游发布后只改版本号。
+    implementation("com.github.HChenX:SuperLyricApi:4.0")
+    implementation("com.github.xiaowine:Lyric-Getter-Api:6.0.0") {
+        // 旧版 kotlin-stdlib-jdk8 由上方 kotlin-stdlib 统一提供。
+        exclude(group = "org.jetbrains.kotlin")
+    }
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     // DexKit Java API is dex'd into code.jar. Native libdexkit.so is NOT packaged in the
     // plugin ZIP (SDK allows only plugin.json/code.jar/assets/); runtime loads it from AM++.

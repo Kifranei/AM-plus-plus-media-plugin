@@ -75,8 +75,12 @@ internal object ArtworkAspectDiag {
         if (view == null) return
         val entry = runCatching { view.resources.getResourceEntryName(view.id) }.getOrNull() ?: return
         if (entry != "artwork_image") return
-        val source = bitmap ?: (drawable as? BitmapDrawable)?.bitmap
+        val source = bitmap ?: PlayerArtworkRecovery.extractBitmap(drawable)
         val ratio = source?.let { if (it.width > 0 && it.height > 0) it.width.toFloat() / it.height else null }
+            ?: drawable?.let {
+                val (w, h) = PlayerArtworkRecovery.drawableDimensions(it)
+                if (w > 0 && h > 0) w.toFloat() / h else null
+            }
         if (ratio != null) lastRatio = ratio
         FileLogger.log(
             "artwork_aspect image id=$entry view=${view.width}x${view.height} " +

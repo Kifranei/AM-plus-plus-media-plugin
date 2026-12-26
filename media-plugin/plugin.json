@@ -4,8 +4,8 @@
   "id": "dev.kifranei.ampp.media",
   "name": "AM 媒体增强",
   "author": "Kifranei",
-  "versionName": "1.4.8",
-  "versionCode": 30,
+  "versionName": "1.4.9",
+  "versionCode": 31,
   "entryClass": "dev.kifranei.ampp.media.MediaIntegrationsPlugin",
   "minAndroidApi": 28,
   "description": "词幕、莫奈封面取色、iOS 媒体控制按钮、歌曲及歌词卡片分享；下载封面、原始 TTML、艺术家传记和专辑介绍。支持中英文。适配 Apple Music 1606–1631 及 7.1.0 / 1635；AM++ 1.7.6+ 独立播放器下保留下载与分享。"
