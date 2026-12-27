@@ -83,14 +83,62 @@ internal class LyriconIntegration(
             val observerType = loader.loadClass(names.getString("observerClass"))
             val requestModel = constructor.newInstance(application)
             var requestedId: String? = null
-            fun request() {
+            // Lyrics that land without translation (e.g. src=req translated=0 and no
+            // later inst update) are re-requested every 5s, at most 3 times, while
+            // translation display is selected; after that the original text stays.
+            val translationRetry = LyriconTranslationRetry()
+            var retryRunnable: Runnable? = null
+            lateinit var maybeScheduleRetry: () -> Unit
+            fun cancelRetry() {
+                retryRunnable?.let(main::removeCallbacks)
+                retryRunnable = null
+                translationRetry.cancelPending()
+            }
+            fun request(force: Boolean = false) {
                 val current = currentSong.current() ?: return
                 val id = current.details.appleMusicId.toString()
-                if (id != state.currentId || state.hasLyrics || requestedId == id || !item.isInstance(current.item)) return
+                if (id != state.currentId || !item.isInstance(current.item)) return
+                if (!force && (state.hasLyrics || requestedId == id)) return
                 requestedId = id
                 runCatching {
                     loadLyrics.invoke(requestModel, current.item)
-                }.onFailure { requestedId = null; MediaRuntime.log("lyricon lyric request failed", it) }
+                }.onFailure {
+                    requestedId = null
+                    MediaRuntime.log("lyricon lyric request failed", it)
+                    main.post { if (scope.isActive) maybeScheduleRetry() }
+                }
+            }
+            maybeScheduleRetry = {
+                if (scope.isActive) {
+                    if (state.currentHasTranslation || !state.translationSelected) {
+                        cancelRetry()
+                    } else {
+                        val delay = translationRetry.onLyrics(state.currentId, state.hasLyrics,
+                            state.currentHasTranslation, state.translationSelected)
+                        if (delay != null) {
+                            val runnable = object : Runnable {
+                                override fun run() {
+                                    if (!scope.isActive) return
+                                    if (translationRetry.onRetryFired(state.currentId, state.hasLyrics,
+                                            state.currentHasTranslation, state.translationSelected)) {
+                                        MediaRuntime.log("lyricon: translation retry " +
+                                            "${translationRetry.attemptsUsed}/${LyriconTranslationRetry.MAX_ATTEMPTS} " +
+                                            "song=${state.currentId}")
+                                        request(force = true)
+                                        // Keep the 5s cadence even if this retry produces
+                                        // no new snapshot; a translated capture cancels it.
+                                        maybeScheduleRetry()
+                                    }
+                                }
+                            }
+                            retryRunnable = runnable
+                            main.postDelayed(runnable, delay)
+                            MediaRuntime.log("lyricon: no translation yet, retry " +
+                                "${translationRetry.attemptsUsed + 1}/${LyriconTranslationRetry.MAX_ATTEMPTS} " +
+                                "in ${delay}ms song=${state.currentId}")
+                        }
+                    }
+                }
             }
             fun hook(method: java.lang.reflect.Method, callback: PluginMethodHook) {
                 check(MediaRuntime.observeMethod(method, callback, scope))
@@ -113,7 +161,11 @@ internal class LyriconIntegration(
                 if (pointer == null) return
                 runCatching {
                     val song = parser.parse(pointer) ?: return@runCatching
-                    main.post { if (scope.isActive) state.lyrics(song, source) }
+                    main.post {
+                        if (!scope.isActive) return@post
+                        state.lyrics(song, source)
+                        if (song.id == state.currentId) maybeScheduleRetry()
+                    }
                 }.onFailure { MediaRuntime.log("lyricon native lyric snapshot failed", it) }
             }
             hook(buildLyrics, object : PluginMethodHook() {
@@ -136,14 +188,39 @@ internal class LyriconIntegration(
                 }
             })
             // This also receives the final manual/automatic replacement supplied by AM++.
+            val installOwner = java.util.concurrent.atomic.AtomicReference<java.lang.ref.WeakReference<Any>?>(null)
             hook(installLyrics, object : PluginMethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
+                    param.thisObject?.let { installOwner.set(java.lang.ref.WeakReference(it)) }
                     if (param.throwable == null) runCatching {
                         val ptr = installedPointer.get(param.thisObject) ?: param.args.getOrNull(0)
                         capture(ptr, LyriconLyricSource.INSTALLED)
                     }.onFailure { MediaRuntime.log("lyricon installed lyric snapshot failed", it) }
                 }
             })
+            // Tcrrry publishes late replacement lyrics through the host result
+            // container, which does not re-run the install hook above. It
+            // broadcasts (same process/package) so we can re-capture the
+            // installed pointer and restart the bounded translation retry.
+            val tcrrryPublished = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    val id = intent?.getLongExtra("song_id", -1L)?.takeIf { it > 0 }?.toString() ?: return
+                    main.postDelayed({
+                        if (!scope.isActive || id != state.currentId || state.currentHasTranslation) return@postDelayed
+                        MediaRuntime.log("lyricon: tcrrry lyrics published notice song=$id, re-capturing installed")
+                        cancelRetry()
+                        translationRetry.resetAttempts(id)
+                        val owner = installOwner.get()?.get()
+                        val ptr = owner?.let { runCatching { installedPointer.get(it) }.getOrNull() }
+                        if (ptr != null) capture(ptr, LyriconLyricSource.INSTALLED)
+                        maybeScheduleRetry()
+                    }, 350L)
+                }
+            }
+            val tcrrryFilter = IntentFilter("dev.kifranei.ampp.media.action.TCRRRY_LYRICS_PUBLISHED")
+            if (Build.VERSION.SDK_INT >= 33) application.registerReceiver(tcrrryPublished, tcrrryFilter, Context.RECEIVER_NOT_EXPORTED)
+            else application.registerReceiver(tcrrryPublished, tcrrryFilter)
+            scope.onClose { application.unregisterReceiver(tcrrryPublished) }
             hook(MediaSession::class.java.getDeclaredMethod("setMetadata", MediaMetadata::class.java), object : PluginMethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (param.throwable != null) return
@@ -158,9 +235,12 @@ internal class LyriconIntegration(
                             duration = metadata.getLong(MediaMetadata.METADATA_KEY_DURATION)) }
                         if (state.metadata(song)) {
                             requestedId = null
+                            cancelRetry()
+                            translationRetry.onSongChanged(song?.id)
                             if (song == null) { playback = null; main.removeCallbacks(tick); provider?.player?.setPlaybackState(false) }
                         }
                         request()
+                        maybeScheduleRetry()
                     }
                 }
             })
@@ -192,6 +272,7 @@ internal class LyriconIntegration(
                     if (!scope.isActive) return@post
                     state.auxiliary(next)
                     MediaRuntime.log("lyricon: auxiliary translation=${next.translation} pronunciation=${next.pronunciation}")
+                    maybeScheduleRetry()
                 }
             }
             val removeTranslation = observeLyriconSelection(requestModel, translationSelected, observerType) {

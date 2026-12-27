@@ -20,6 +20,7 @@ internal class LyriconSongState(
         val source: LyriconLyricSource,
         val updatedAtMs: Long,
         val hasTranslation: Boolean,
+        val hasTranslationText: Boolean,
         val hasWordTiming: Boolean,
     )
 
@@ -32,6 +33,9 @@ internal class LyriconSongState(
     val currentId: String? get() = metadata?.id
     val hasLyrics: Boolean get() = !metadata?.id?.let(songs::get)?.song?.lyrics.isNullOrEmpty()
     val currentSource: LyriconLyricSource? get() = metadata?.id?.let(songs::get)?.source
+    /** True when the current track's cached lyrics carry actual translation text (roma does not count). */
+    val currentHasTranslation: Boolean get() = metadata?.id?.let(songs::get)?.hasTranslationText == true
+    val translationSelected: Boolean get() = auxiliary.translation
 
     fun auxiliary(selection: LyriconAuxiliarySelection) {
         if (selection == auxiliary) return
@@ -73,7 +77,14 @@ internal class LyriconSongState(
 
         return when (incoming.source) {
             LyriconLyricSource.REQUEST_MODEL -> {
-                if (existing.source != LyriconLyricSource.REQUEST_MODEL) return false
+                if (existing.source != LyriconLyricSource.REQUEST_MODEL) {
+                    // A bounded translation retry re-requests through the request model
+                    // after an installed/UI snapshot already landed without translation.
+                    // Let that retry upgrade the same text with translation, but
+                    // never replace different lyrics or lose existing word timing.
+                    return sameContent && incoming.hasTranslationText &&
+                        !existing.hasTranslationText && !losesWordTiming
+                }
                 if (sameContent && isDowngrade) return false
                 !(withinRaceWindow && isDowngrade)
             }
@@ -93,6 +104,13 @@ internal class LyriconSongState(
             LyriconLyricSource.INSTALLED -> {
                 if (existing.source == LyriconLyricSource.INSTALLED) {
                     if (sameContent && isDowngrade) return false
+                    // A translated replacement install can be followed within
+                    // milliseconds by the host installing its own untranslated
+                    // native lyrics (different line count, so sameContent is
+                    // false). That stale install must not wipe translation or
+                    // word timing; genuine replacements after the race window
+                    // still update.
+                    if (withinRaceWindow && isDowngrade) return false
                     return true
                 }
                 if (sameContent && isDowngrade) return false
@@ -118,6 +136,7 @@ internal class LyriconSongState(
             source = source,
             updatedAtMs = now,
             hasTranslation = lines.any { !it.translation.isNullOrBlank() || !it.roma.isNullOrBlank() },
+            hasTranslationText = lines.any { !it.translation.isNullOrBlank() },
             hasWordTiming = lines.any { !it.words.isNullOrEmpty() },
         )
     }

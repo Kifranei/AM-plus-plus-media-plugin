@@ -47,11 +47,14 @@ class LyriconSongStateTest {
     }
 
     @Test fun `new lyric replacement cannot borrow subtitles from an earlier version`() {
+        var now = 1_000L
         val output = mutableListOf<Song?>()
-        val state = LyriconSongState(output::add)
+        val state = LyriconSongState({ now }, output::add)
         state.auxiliary(LyriconAuxiliarySelection(translation = true))
         state.metadata(Song(id = "1"))
         state.lyrics(Song(id = "1", lyrics = listOf(RichLyricLine(text = "old", translation = "旧"))), installed = true)
+        // Genuine replacement after the install race window.
+        now += LyriconSongState.RACE_WINDOW_MS + 100L
         state.lyrics(lyrics("1", "replacement"), installed = true)
         assertEquals("replacement", output.last()?.lyrics?.single()?.text)
         assertNull(output.last()?.lyrics?.single()?.translation)
@@ -216,5 +219,80 @@ class LyriconSongStateTest {
         state.lyrics(richLyrics("6786665722", "new prophecy line", translation = null), LyriconLyricSource.INSTALLED)
         assertEquals("new prophecy line", output.last()?.lyrics?.single()?.text)
         assertNull(output.last()?.lyrics?.single()?.translation)
+    }
+
+    @Test fun `stale untranslated install cannot wipe translated replacement in race window`() {
+        var now = 50_000L
+        val output = mutableListOf<Song?>()
+        val state = LyriconSongState({ now }, output::add)
+        state.auxiliary(LyriconAuxiliarySelection(translation = true))
+        state.metadata(Song(id = "1828816996"))
+
+        // 15:46:30.509 translated replacement: 26 lines, translated=22, word timing.
+        state.lyrics(
+            Song(id = "1828816996", lyrics = listOf(
+                RichLyricLine(text = "Washing what you know out to sea, yeah",
+                    translation = "洗你读到海上，是的",
+                    words = listOf(LyricWord(text = "Washing", begin = 0, end = 500, duration = 500))),
+                RichLyricLine(text = "You can see your life", translation = "你今晚可以看到你的生活"),
+            )),
+            LyriconLyricSource.INSTALLED,
+        )
+        assertTrue(state.currentHasTranslation)
+
+        // 175ms later the host installs native lyrics: fewer lines, no translation.
+        now += 175L
+        state.lyrics(lyrics("1828816996", "Washing what you know out to sea, yeah"),
+            LyriconLyricSource.INSTALLED)
+        assertTrue(state.currentHasTranslation)
+        assertEquals(2, output.last()?.lyrics?.size)
+        assertEquals("洗你读到海上，是的", output.last()?.lyrics?.first()?.translation)
+
+        // A genuine replacement after the race window still updates.
+        now += LyriconSongState.RACE_WINDOW_MS + 100L
+        state.lyrics(lyrics("1828816996", "genuine replacement"), LyriconLyricSource.INSTALLED)
+        assertEquals("genuine replacement", output.last()?.lyrics?.single()?.text)
+        assertFalse(state.currentHasTranslation)
+    }
+
+    @Test fun `translation retry can upgrade installed lyrics with same text`() {
+        val output = mutableListOf<Song?>()
+        val state = LyriconSongState(output::add)
+        state.auxiliary(LyriconAuxiliarySelection(translation = true))
+        state.metadata(Song(id = "6767506496"))
+        state.lyrics(lyrics("6767506496", "I shouldn't blame myself"), LyriconLyricSource.INSTALLED)
+        assertFalse(state.currentHasTranslation)
+        assertTrue(state.translationSelected)
+        assertNull(output.last()?.lyrics?.single()?.translation)
+
+        // Bounded retry re-requests through the request model 5s later.
+        state.lyrics(
+            Song(id = "6767506496", lyrics = listOf(RichLyricLine(
+                text = "I shouldn't blame myself", translation = "我不应该责怪自己"))),
+            LyriconLyricSource.REQUEST_MODEL,
+        )
+        assertTrue(state.currentHasTranslation)
+        assertEquals("我不应该责怪自己", output.last()?.lyrics?.single()?.translation)
+    }
+
+    @Test fun `translation retry cannot replace different text or lose word timing`() {
+        val output = mutableListOf<Song?>()
+        val state = LyriconSongState(output::add)
+        state.auxiliary(LyriconAuxiliarySelection(translation = true))
+        state.metadata(Song(id = "1"))
+        state.lyrics(richLyrics("1", "installed line", translation = null), LyriconLyricSource.INSTALLED)
+
+        // Same text + translation but no word timing: keep installed word timing.
+        state.lyrics(
+            Song(id = "1", lyrics = listOf(RichLyricLine(text = "installed line", translation = "译文"))),
+            LyriconLyricSource.REQUEST_MODEL,
+        )
+        assertEquals(LyriconLyricSource.INSTALLED, state.currentSource)
+        assertFalse(state.currentHasTranslation)
+
+        // Different text from the request model never overwrites installed lyrics.
+        state.lyrics(richLyrics("1", "other line", "其它译文"), LyriconLyricSource.REQUEST_MODEL)
+        assertEquals("installed line", output.last()?.lyrics?.single()?.text)
+        assertFalse(state.currentHasTranslation)
     }
 }

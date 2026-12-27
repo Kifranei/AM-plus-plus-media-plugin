@@ -7,6 +7,12 @@ internal class MediaSettingsText private constructor(private val chinese: Boolea
     val introduction get() = text("各功能可在下方启用；保存后需完全停止并重新打开 Apple Music 才会生效。",
         "Enable features below. After saving, fully stop and reopen Apple Music for changes to take effect.")
     val lyricon get() = text("启用词幕集成", "Enable Lyricon integration")
+    val hdCover get() = text("强制高清封面", "Force HD artwork")
+    val hdCoverDescription get() = text("封面请求放大到 1440px，预取下几首；请先停用独立高清封面插件。", "Upscale artwork requests to 1440px and prefetch upcoming tracks; disable the standalone HD cover plugin first.")
+    val hdCoverHome get() = text("主页封面也高清", "HD artwork on home page too")
+    val hdCoverHomeDescription get() = text("开：主页封面（≥500px）也放大；关：仅播放页（≥850px）。保存后重开生效。", "On: home artwork (>=500px) also upscaled. Off: player only (>=850px). Reopen after saving.")
+    val artistGpuFix get() = text("歌手页滑动优化", "Artist page scroll optimization")
+    val artistGpuFixDescription get() = text("滚动时冻结模糊/渐变层合成（含歌手简介页），停滚恢复原效果，降低 GPU 占用。保存后重开生效。", "Freeze blur/gradient compositing while scrolling and restore on stop. Reopen after saving.")
     val lyriconDescription get() = text("通过词幕模块在播放页显示增强歌词。", "Show enhanced lyrics on the player screen through the Lyricon module.")
     val iosControls get() = text("iOS 媒体输出按钮", "iOS media output button")
     val iosControlsDescription get() = text("使用系统音频输出按钮，并在图标下方显示当前输出设备名称。",
@@ -46,6 +52,9 @@ internal class MediaSettingsText private constructor(private val chinese: Boolea
     val lyricsAndMedia get() = text("歌词", "Lyrics")
     val playbackAppearance get() = text("播放页与外观", "Player screen & appearance")
     val shareAndDownload get() = text("分享与下载", "Sharing & downloads")
+    val logCleanup get() = text("日志与诊断", "Logs & diagnostics")
+    val fantasticLogGuard get() = text("抑制 Fantastic 歌词红色报错", "Suppress Fantastic lyric red error")
+    val fantasticLogGuardDescription get() = text("AM++ Fantastic 歌词找不到原生滚动监听时会打红色报错，但不闪退、会自动回退歌词显示，容易误导排查。开启后只把这一条降级为媒体增强诊断信息，其他报错不受影响。保存后重开生效。", "AM++ Fantastic lyrics log a red error when the native scroll listener is missing, but it does not crash and falls back automatically. This downgrades only that entry to media diagnostics; other errors are untouched. Reopen after saving.")
     val currentRun get() = text("本次运行状态", "Current session status")
     val autoTransition get() = text("自动过渡", "Auto-Transition")
     val enableAutoTransition get() = text("启用自动过渡", "Enable Auto-Transition")

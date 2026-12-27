@@ -140,6 +140,30 @@ internal fun MiuixSettingsPage(
                 if (supported("iosControls") || supported("monet")) item("playback") {
                     SmallTitle(text = text.playbackAppearance)
                     GlassCard(modifier = Modifier.fillMaxWidth()) {
+                        SwitchPreference(
+                            checked = state.hdCover,
+                            onCheckedChange = {
+                                state = state.copy(hdCover = it)
+                                onPersist(state)
+                            },
+                            title = text.hdCover,
+                            summary = text.hdCoverDescription,
+                        )
+                        if (state.hdCover) SwitchPreference(
+                            checked = state.hdCoverHome,
+                            onCheckedChange = {
+                                state = state.copy(hdCoverHome = it)
+                                onPersist(state)
+                            },
+                            title = text.hdCoverHome,
+                            summary = text.hdCoverHomeDescription,
+                        )
+                        SwitchPreference(
+                            checked = state.artistGpuFix,
+                            onCheckedChange = { state = state.copy(artistGpuFix = it); onPersist(state) },
+                            title = text.artistGpuFix,
+                            summary = text.artistGpuFixDescription,
+                        )
                         if (supported("iosControls")) SwitchPreference(
                             checked = state.iosControls,
                             onCheckedChange = {
@@ -185,6 +209,27 @@ internal fun MiuixSettingsPage(
                             title = text.contentDownloads,
                             summary = text.contentDownloadsDescription,
                         )
+                    }
+                }
+
+                item("logCleanup") {
+                    SmallTitle(text = text.logCleanup)
+                    GlassCard(modifier = Modifier.fillMaxWidth()) {
+                        SwitchPreference(
+                            checked = state.fantasticLogGuard,
+                            onCheckedChange = { state = state.copy(fantasticLogGuard = it); onPersist(state) },
+                            title = text.fantasticLogGuard,
+                            summary = text.fantasticLogGuardDescription,
+                        )
+                    }
+                }
+
+                item("save") {
+                    Button(
+                        onClick = { onPersist(state) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(text = text.save)
                     }
                 }
 

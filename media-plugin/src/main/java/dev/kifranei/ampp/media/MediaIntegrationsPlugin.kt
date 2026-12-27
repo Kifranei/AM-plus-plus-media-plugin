@@ -72,6 +72,10 @@ class MediaIntegrationsPlugin : AmppPlugin() {
             val diag = ArtworkAspectDiag.install(runtime)
             runtime.onClose { runCatching { diag.close() } }
         }
+        runCatching {
+            val gpuDiag = ArtistPageGpuDiag.install(app)
+            runtime.onClose { runCatching { gpuDiag.close() } }
+        }
         val loader = runtime.hostClassLoader
         val build = TargetBuild(runtime.hostPackageName, runtime.hostVersionName, runtime.hostVersionCode)
         standaloneHost = detectStandaloneHost(loader)
@@ -105,6 +109,15 @@ class MediaIntegrationsPlugin : AmppPlugin() {
                     MediaDiag.event("capability", "$name -> FAILED (skipped, host unchanged)", it, key = null)
                 }
             } finally { MediaDiag.capability = null }
+        }
+        install(text.hdCover, configured.hdCover, "shared:applemusic-hd-artwork") {
+            HdCoverIntegration(runtime, configured.hdCoverHome) { FileLogger.log("HDCOVER", it) }.install()
+        }
+        install(text.artistGpuFix, configured.artistGpuFix, "shared:applemusic-artist-gpu-fix") {
+            val fix = ArtistGpuFix.install(app, configured.artistGpuFix); runtime.onClose { runCatching { fix.close() } }; fix.status()
+        }
+        install(text.fantasticLogGuard, configured.fantasticLogGuard, "shared:applemusic-fantastic-log-guard") {
+            val guard = FantasticLyricLogGuard.install(); runtime.onClose { runCatching { guard.close() } }; guard.status()
         }
         install(text.monetCoverColor, !standaloneHost && configured.monetMode.isEnabled && PluginProfiles.supports("monet"), "shared:applemusic-monet-cover-color") {
             MonetIntegration(runtime, configured.monetMode).install()
