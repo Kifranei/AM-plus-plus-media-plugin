@@ -110,10 +110,12 @@ class MediaIntegrationsPlugin : AmppPlugin() {
                 }
             } finally { MediaDiag.capability = null }
         }
-        install(text.hdCover, configured.hdCover, "shared:applemusic-hd-artwork") {
-            HdCoverIntegration(runtime, configured.hdCoverHome) { FileLogger.log("HDCOVER", it) }.install()
+        install(text.hdCover, (configured.hdCover || configured.hdCoverHome) && PluginProfiles.supports("hdCover"), "shared:applemusic-hd-artwork") {
+            val hd = HdCoverIntegration(runtime, configured.hdCover, configured.hdCoverHome, standaloneHost) { FileLogger.log("HDCOVER", it) }
+            runtime.onClose { runCatching { hd.close() } }
+            hd.install()
         }
-        install(text.artistGpuFix, configured.artistGpuFix, "shared:applemusic-artist-gpu-fix") {
+        install(text.artistGpuFix, configured.artistGpuFix && PluginProfiles.supports("artistGpuFix"), "shared:applemusic-artist-gpu-fix") {
             val fix = ArtistGpuFix.install(app, configured.artistGpuFix); runtime.onClose { runCatching { fix.close() } }; fix.status()
         }
         install(text.fantasticLogGuard, configured.fantasticLogGuard, "shared:applemusic-fantastic-log-guard") {
@@ -204,9 +206,14 @@ class MediaIntegrationsPlugin : AmppPlugin() {
                         initial = initial,
                         hostVersionCode = runtime.hostVersionCode.toInt(),
                         oplusUnsupported = OplusRomDetector.current,
-                        featureSupport = (if (standaloneHost) listOf("sharing", "contentDownloads") else listOf(
+                        // hdCover/artistGpuFix stay switchable in standalone mode too:
+                        // they still run there (URL upscale / artist page), only the
+                        // native-player cover repair inside HdCover is gated off.
+                        featureSupport = (if (standaloneHost) listOf(
+                            "sharing", "contentDownloads", "hdCover", "artistGpuFix"
+                        ) else listOf(
                             "lyricon", "systemLyricDelivery", "iosControls",
-                            "sharing", "contentDownloads", "monet"
+                            "sharing", "contentDownloads", "monet", "hdCover", "artistGpuFix"
                         ))
                             .associateWith(PluginProfiles::supports),
                         status = ArrayList(status),

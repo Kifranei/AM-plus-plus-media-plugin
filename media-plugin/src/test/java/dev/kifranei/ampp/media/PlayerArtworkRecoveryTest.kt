@@ -40,6 +40,22 @@ class PlayerArtworkRecoveryTest {
         assertEquals(1, hops)
     }
 
+    @Test fun `artwork sync defers only while host size animation runs`() {
+        assertFalse(PlayerArtworkRecovery.shouldDeferArtworkSync(false))
+        assertTrue(PlayerArtworkRecovery.shouldDeferArtworkSync(true))
+    }
+
+    @Test fun `scale pivot is the irregular card centre not the square slot`() {
+        assertEquals(444f, PlayerArtworkRecovery.centrePivot(888), 0.01f)
+        assertEquals(636f, PlayerArtworkRecovery.centrePivot(1272), 0.01f)
+    }
+
+    @Test fun `placeholder cover fits ratio inside square box`() {
+        assertEquals(888 to 1272, PlayerArtworkRecovery.fitRatioInSquare(1272, 1272f / 1821f))
+        assertEquals(1272 to 1272, PlayerArtworkRecovery.fitRatioInSquare(1272, 1f))
+        assertEquals(1272 to 954, PlayerArtworkRecovery.fitRatioInSquare(1272, 4f / 3f))
+    }
+
     @Test fun `host resize is skipped only during an active AutoMix transition`() {
         assertTrue(PlayerArtworkRecovery.shouldResizeHost(hostAutoMixActive = false, transitionActive = false))
         assertTrue(PlayerArtworkRecovery.shouldResizeHost(hostAutoMixActive = false, transitionActive = true))

@@ -137,10 +137,12 @@ internal fun MiuixSettingsPage(
                     }
                 }
 
-                if (supported("iosControls") || supported("monet")) item("playback") {
+                // hdCover/artistGpuFix run independently of iosControls/monet, so this
+                // group must always be reachable; only the ios/monet rows are gated.
+                item("playback") {
                     SmallTitle(text = text.playbackAppearance)
                     GlassCard(modifier = Modifier.fillMaxWidth()) {
-                        SwitchPreference(
+                        if (supported("hdCover")) SwitchPreference(
                             checked = state.hdCover,
                             onCheckedChange = {
                                 state = state.copy(hdCover = it)
@@ -149,7 +151,7 @@ internal fun MiuixSettingsPage(
                             title = text.hdCover,
                             summary = text.hdCoverDescription,
                         )
-                        if (state.hdCover) SwitchPreference(
+                        if (supported("hdCover")) SwitchPreference(
                             checked = state.hdCoverHome,
                             onCheckedChange = {
                                 state = state.copy(hdCoverHome = it)
@@ -158,7 +160,7 @@ internal fun MiuixSettingsPage(
                             title = text.hdCoverHome,
                             summary = text.hdCoverHomeDescription,
                         )
-                        SwitchPreference(
+                        if (supported("artistGpuFix")) SwitchPreference(
                             checked = state.artistGpuFix,
                             onCheckedChange = { state = state.copy(artistGpuFix = it); onPersist(state) },
                             title = text.artistGpuFix,
@@ -217,7 +219,23 @@ internal fun MiuixSettingsPage(
                     GlassCard(modifier = Modifier.fillMaxWidth()) {
                         SwitchPreference(
                             checked = state.fantasticLogGuard,
-                            onCheckedChange = { state = state.copy(fantasticLogGuard = it); onPersist(state) },
+                            onCheckedChange = { enabled ->
+                                if (!enabled) {
+                                    state = state.copy(fantasticLogGuard = false); onPersist(state)
+                                } else {
+                                    // 二次确认：只应在调试时开启，避免掩盖真实报错。
+                                    android.app.AlertDialog.Builder(context)
+                                        .setTitle(text.fantasticLogGuard)
+                                        .setMessage(
+                                            "此功能只应在调试时开启，正常使用可不开启：它会把 Fantastic 歌词的红色报错降级为诊断信息，" +
+                                                "可能掩盖真实问题。确定开启吗？")
+                                        .setPositiveButton("确认") { _, _ ->
+                                            state = state.copy(fantasticLogGuard = true); onPersist(state)
+                                        }
+                                        .setNegativeButton("取消", null)
+                                        .show()
+                                }
+                            },
                             title = text.fantasticLogGuard,
                             summary = text.fantasticLogGuardDescription,
                         )

@@ -8,6 +8,16 @@ import java.io.File
 
 class MediaSettingsStoreTest {
     @get:Rule val temporary = TemporaryFolder()
+    @Test fun `new features default off like every other feature`() {
+        val defaults = MediaSettings()
+        assertFalse(defaults.hdCover); assertFalse(defaults.hdCoverHome)
+        assertFalse(defaults.artistGpuFix); assertFalse(defaults.fantasticLogGuard)
+        val decoded = MediaSettings.decode("{}")
+        assertFalse(decoded.hdCover); assertFalse(decoded.hdCoverHome)
+        assertFalse(decoded.artistGpuFix); assertFalse(decoded.fantasticLogGuard)
+        // An explicit saved opt-in is preserved.
+        assertTrue(MediaSettings.decode("{\"hd_cover\":true}").hdCover)
+    }
     @Test fun `absent file and untyped booleans leave all features disabled`() {
         assertEquals(MediaSettings(), MediaSettingsStore(temporary.root).read())
         assertEquals(MediaSettings(), MediaSettings.decode("{\"lyricon\":\"true\",\"ios_controls\":1,\"player_glass\":\"true\",\"quality_glass\":1}"))

@@ -46,6 +46,30 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
         internal fun shouldResizeHost(hostAutoMixActive: Boolean, transitionActive: Boolean): Boolean =
             !(hostAutoMixActive && transitionActive)
 
+        /**
+         * Defer card resizing / host resize sync while the host size animation is running
+         * (play/pause scale on seek). Scale/translation alone must NOT defer:
+         * the card's resting transform is not identity, so deferring on it
+         * left the card square indefinitely (2026-12-29 device test).
+         * Resizing the irregular card mid-animation shifts its scale anchor
+         * sideways for a few frames, and the host resize call cancels the
+         * running animation outright (sheet dismiss included, so back
+         * appears to do nothing until the activity finishes). The pre-draw
+         * watch retries every frame, so the sync lands right after the
+         * animation settles.
+         */
+        internal fun shouldDeferArtworkSync(sizeAnimationRunning: Boolean): Boolean =
+            sizeAnimationRunning
+
+        /** Scale anchor must be the view's own centre, not the square slot's. */
+        internal fun centrePivot(size: Int): Float = size / 2f
+
+        /** Fit [ratio] (w/h) inside a square box of [side], touching one pair of edges. */
+        internal fun fitRatioInSquare(side: Int, ratio: Float): Pair<Int, Int> =
+            if (ratio >= 1f) side to (side / ratio).toInt().coerceAtLeast(1)
+            else (side * ratio).toInt().coerceAtLeast(1) to side
+
+
         /** 沿包装链向内解包，直到 [next] 返回 null；带深度上限防止环引用。 */
         internal fun <T : Any> innermost(root: T, maxDepth: Int = MAX_UNWRAP_DEPTH, next: (T) -> T?): T {
             var current = root
@@ -158,13 +182,30 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
             val image = card.findViewById<ImageView>(
                 root.resources.getIdentifier(imageIdName, "id", build.packageName),
             ) ?: return
+            if (image.scaleType != ImageView.ScaleType.FIT_CENTER) {
+                image.scaleType = ImageView.ScaleType.FIT_CENTER
+            }
+            val ownerForAnim = owners[card]?.get()
+            val sizeAnimationRunning = ownerForAnim != null &&
+                (runCatching { sizeAnimation.get(ownerForAnim) as? Animator }.getOrNull()?.isRunning == true)
+            if (shouldDeferArtworkSync(sizeAnimationRunning)) {
+                // Paused state stops pre-draw passes, so a deferred sync
+                // would never run and the refilled portrait cover stays
+                // shifted in the square slot. Retry after the animation.
+                root.postDelayed({ if (scope.isActive) applyAspectNow(root) }, 400L)
+                return
+            }
             // 圆角/过渡/图层包装的 intrinsic 尺寸可能是各层最大值（常为正方形），需解包到真实封面。
-            val rawDrawable = image.drawable ?: return
-            val (width, height) = drawableDimensions(rawDrawable)
-            if (width <= 0 || height <= 0) return
             val side = minOf(container.width, container.height)
             if (side <= 0) return
-            val imageRatio = width.toFloat() / height.toFloat()
+            val rawDrawable = image.drawable
+            val (width, height) = rawDrawable?.let { drawableDimensions(it) } ?: (0 to 0)
+            // Cover not loaded yet (black placeholder): pre-size the card
+            // from the current track's MediaSession artwork ratio, checked
+            // per track, instead of keeping the previous track's shape
+            // (portrait rectangle for a square cover and vice versa).
+            val imageRatio = if (width > 0 && height > 0) width.toFloat() / height.toFloat()
+                else ArtworkAspectDiag.lastMetadataRatio ?: ArtworkAspectDiag.lastRatio ?: return
             // During a crossfade the ImageView can still hold the previous track's
             // irregular drawable after MediaSession metadata already describes the next
             // normal cover. Trust the fresh metadata ratio so the next square cover is not
@@ -181,10 +222,7 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
                         "metadata=$metadataRatio source=${width}x$height",
                 )
             }
-            val targetW: Int
-            val targetH: Int
-            if (ratio >= 1f) { targetW = side; targetH = (side / ratio).toInt().coerceAtLeast(1) }
-            else { targetH = side; targetW = (side * ratio).toInt().coerceAtLeast(1) }
+            val (targetW, targetH) = fitRatioInSquare(side, ratio)
             val cardParams = card.layoutParams ?: return
             if (cardParams.width != targetW || cardParams.height != targetH) {
                 originals.putIfAbsent(card, cardParams.width to cardParams.height)

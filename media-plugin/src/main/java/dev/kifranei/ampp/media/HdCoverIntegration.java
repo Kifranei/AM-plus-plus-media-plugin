@@ -24,6 +24,7 @@ import dev.amenhancer.plugin.api.PluginContext;
 import dev.amenhancer.plugin.api.PluginHook;
 import dev.amenhancer.plugin.api.PluginObservation;
 import dev.amenhancer.plugin.api.PluginObserver;
+import dev.amenhancer.plugin.api.PluginRegistration;
 
 import java.io.File;
 import java.lang.reflect.InvocationHandler;
@@ -48,13 +49,50 @@ import java.util.Set;
  *    so known pairs are tried and verified reflectively; unresolved hooks are
  *    skipped (fail-open) and reported in the log.
  */
-final class HdCoverIntegration {
+final class HdCoverIntegration implements AutoCloseable {
     private final java.util.function.Consumer<String> diagLog;
+    private final boolean playerHd;
     private final boolean homeHd;
-    HdCoverIntegration(PluginContext context, boolean homeHd, java.util.function.Consumer<String> diagLog) {
-        this.context = context; this.homeHd = homeHd; this.diagLog = diagLog;
+    /** AM++ 1.7.6 standalone player: native artwork_image is not the visible
+     *  cover there, so cover repair/restore must not run (URL upscale only). */
+    private final boolean standaloneHost;
+    /** Owns every hook/observer registration and delayed callback below;
+     *  PluginScope also self-registers on the plugin runtime's onClose. */
+    private final PluginScope scope = new PluginScope();
+    private volatile boolean closed;
+    HdCoverIntegration(PluginContext context, boolean playerHd, boolean homeHd,
+                       boolean standaloneHost,
+                       java.util.function.Consumer<String> diagLog) {
+        this.context = context; this.playerHd = playerHd; this.homeHd = homeHd;
+        this.standaloneHost = standaloneHost; this.diagLog = diagLog;
+        scope.onClose(() -> {
+            closed = true;
+            mainHandler.removeCallbacksAndMessages(null);
+            pendingPrefetch = null; pendingRepair = null; pendingDiagSummary = null;
+            artworkViewRef = null;
+            return kotlin.Unit.INSTANCE;
+        });
     }
-    private int minUpscale() { return homeHd ? 500 : 850; }
+    @Override public void close() { scope.close(); }
+    /** Keep the registration so plugin unload/reload releases the hook. */
+    private void register(PluginRegistration registration) {
+        if (registration != null) scope.onClose(() -> {
+            registration.close();
+            return kotlin.Unit.INSTANCE;
+        });
+    }
+    private void postDelayed(Runnable runnable, long delayMs) {
+        if (!closed) mainHandler.postDelayed(runnable, delayMs);
+    }
+    /**
+     * Player and home HD are independent switches: player requests are
+     * >=850px, home cards 500-849px. Either can run alone (new AM++
+     * standalone player already has player HD built in).
+     */
+    static boolean shouldUpscale(boolean playerHd, boolean homeHd, int reqMax) {
+        return (playerHd && reqMax >= 850) || (homeHd && reqMax >= 500 && reqMax < 850);
+    }
+    private boolean shouldUpscale(int reqMax) { return shouldUpscale(playerHd, homeHd, reqMax); }
     /**
      * 1.0.1: cap lowered 3000 -> 2000 and small requests left alone.
      * Upscaling every artwork request (thumbnails, placeholders, dynamic-cover
@@ -137,13 +175,18 @@ final class HdCoverIntegration {
             Class<?> storeItem = loader.loadClass(
                     "com.apple.android.music.playback.model.StoreMediaItem");
             Method getArtworkUrl = storeItem.getDeclaredMethod("getArtworkUrl", int.class, int.class);
-            context.getHooks().hook(getArtworkUrl, false, new PluginHook() {
+            register(context.getHooks().hook(getArtworkUrl, false, new PluginHook() {
                 @Override public void before(PluginCall call) {
                     try {
                         Object[] args = call.getArguments();
                         int w = args[0] instanceof Number ? ((Number) args[0]).intValue() : 0;
                         int h = args[1] instanceof Number ? ((Number) args[1]).intValue() : 0;
-                        if (Math.max(w, h) < minUpscale()) {
+                        // StoreMediaItem.getArtworkUrl feeds the player /
+                        // notification / standalone player, not home cards:
+                        // gate it by the player switch only, or a 512px
+                        // square request upscaled by the home range crops
+                        // irregular covers square in the standalone player.
+                        if (!playerHd || Math.max(w, h) < 500) {
                             diagLastRequest = "getArtworkUrl " + w + "x" + h + " skip-small";
                             logArtworkOnce(diagLastRequest);
                             return;
@@ -156,7 +199,7 @@ final class HdCoverIntegration {
                     } catch (Throwable ignored) {
                     }
                 }
-            });
+            }));
             hooked++;
             log("HD cover: hooked StoreMediaItem.getArtworkUrl(int,int)");
         } catch (Throwable e) {
@@ -166,21 +209,31 @@ final class HdCoverIntegration {
         Method[] builder = resolveBuilder(loader);
         if (builder != null) {
             builderMethod = builder[0]; normalizeMethod = builder[1];
-            try { builderTypeClass = loader.loadClass(KNOWN_BUILDERS[0][1]); } catch (Throwable ignored) { try { builderTypeClass = loader.loadClass(KNOWN_BUILDERS[1][1]); } catch (Throwable ignored2) {} }
+            // builderTypeClass is the type class of the pair resolveBuilder
+            // actually verified; do not force the 1635 name (q65) over it.
             final Method normalize = builder[1];
-            context.getHooks().hook(builder[0], false, new PluginHook() {
+            register(context.getHooks().hook(builder[0], false, new PluginHook() {
                 @Override public void before(PluginCall call) {
                     try {
                         Object[] args = call.getArguments();
                         // Dynamic/video artwork and blur backgrounds: leave untouched
                         // so the dynamic cover transition is not delayed.
+                        // Standalone player + player HD off: do not upscale
+                        // square-crop requests; the 1440 square bitmap lands
+                        // in cache and the standalone player shows irregular
+                        // covers cropped square instead of exact-shape.
+                        if (standaloneHost && !playerHd && args[1] != null
+                                && "SQUARE_CENTER_CROP".equals(args[1].toString())) {
+                            logArtworkOnce("builder type=" + args[1] + " skip-standalone-square");
+                            return;
+                        }
                         if (args[1] != null && SKIP_TYPES.contains(args[1].toString())) {
                             logArtworkOnce("builder type=" + args[1] + " skip-type");
                             return;
                         }
                         int reqW = args[2] instanceof Number ? ((Number) args[2]).intValue() : 0;
                         int reqH = args[3] instanceof Number ? ((Number) args[3]).intValue() : 0;
-                        if (Math.max(reqW, reqH) < minUpscale()) {
+                        if (!shouldUpscale(Math.max(reqW, reqH))) {
                             diagLastRequest = "builder type=" + args[1] + " " + reqW + "x" + reqH + " skip-small";
                             logArtworkOnce(diagLastRequest);
                             return;
@@ -209,20 +262,28 @@ final class HdCoverIntegration {
                         if (r instanceof String) diagLastUrlSize = urlSizeSegment((String) r);
                     } catch (Throwable ignored) { }
                 }
-            });
+            }));
             hooked++;
             log("HD cover: hooked " + builder[0].getDeclaringClass().getName() + ".k");
         } else {
             log("HD cover: artwork builder not found for host "
                     + context.getHostVersionName() + "/" + context.getHostVersionCode());
         }
-        installPrefetchObservers();
-        installCoverRepairObserver();
+        if (playerHd) installPrefetchObservers();
+        if (!playerHd) {
+            log("HD cover: player HD off, prefetch/repair skipped (home only)");
+        } else if (standaloneHost) {
+            log("HD cover: standalone player host, native cover repair disabled (URL upscale only)");
+        } else {
+            installCoverRepairObserver();
+        }
         installStandaloneArtworkDiag(loader);
-        log("HD cover: fix installed 1.4.2.24 (artwork resolution diagnostics; video-layer guard retained)");
-        log("HD cover: active with " + hooked + " hook(s), 1440px, homeHd=" + homeHd + " minUpscale=" + minUpscale() + ", exact-shape prefetch, next-track prefetch + cover repair on");
+        if (hooked > 0) scope.activate(); else scope.close();
+        log("HD cover: installed (artwork resolution diagnostics; video-layer guard retained)");
+        log("HD cover: active with " + hooked + " hook(s), 1440px, playerHd=" + playerHd + " homeHd=" + homeHd);
         return hooked > 0
-                ? new TargetCapabilityInstall.Active("已启用（" + hooked + " 个 hook，1440px，" + (homeHd ? "含主页" : "仅播放页") + "）")
+                ? new TargetCapabilityInstall.Active("已启用（" + hooked + " 个 hook，1440px，"
+                        + (playerHd && homeHd ? "播放页+主页" : playerHd ? "仅播放页" : "仅主页") + "）")
                 : new TargetCapabilityInstall.Unsupported("未启用：此宿主版本无可用封面 hook");
     }
 
@@ -240,7 +301,7 @@ final class HdCoverIntegration {
      */
     private void installPrefetchObservers() {
         try {
-            context.getHooks().observe(
+            register(context.getHooks().observe(
                     MediaSession.class.getDeclaredMethod("setQueue", List.class),
                     new PluginObserver() {
                         @Override public void after(PluginObservation call) {
@@ -256,8 +317,8 @@ final class HdCoverIntegration {
                                 schedulePrefetch();
                             }
                         }
-                    });
-            context.getHooks().observe(
+                    }));
+            register(context.getHooks().observe(
                     MediaSession.class.getDeclaredMethod("setPlaybackState", PlaybackState.class),
                     new PluginObserver() {
                         @Override public void after(PluginObservation call) {
@@ -271,8 +332,8 @@ final class HdCoverIntegration {
                                 }
                             }
                         }
-                    });
-            context.getHooks().observe(
+                    }));
+            register(context.getHooks().observe(
                     MediaSession.class.getDeclaredMethod("setMetadata", MediaMetadata.class),
                     new PluginObserver() {
                         @Override public void after(PluginObservation call) {
@@ -299,12 +360,12 @@ final class HdCoverIntegration {
                                     diagStandaloneBitmap = null;
                                     scheduleArtworkDiagSummary(id);
                                     scheduleCoverRepair(1700, true);
-                                    mainHandler.postDelayed(
+                                    postDelayed(
                                             () -> scheduleCoverRepair(0, true), 3400);
                                 }
                             }
                         }
-                    });
+                    }));
             log("HD cover: prefetch observers installed");
         } catch (Throwable e) {
             log("HD cover: prefetch observers failed (prefetch off)" + ": " + e);
@@ -312,7 +373,9 @@ final class HdCoverIntegration {
     }
 
     private void schedulePrefetch() {
+        if (closed) return;
         mainHandler.post(() -> {
+            if (closed) return;
             if (pendingPrefetch != null) mainHandler.removeCallbacks(pendingPrefetch);
             pendingPrefetch = this::prefetchNext;
             mainHandler.postDelayed(pendingPrefetch, 50);
@@ -373,17 +436,53 @@ final class HdCoverIntegration {
         }
     }
 
-    /** Rewrite an artwork URL (template or sized) to the 2000px player variant. */
-    static String hdArtworkUrl(String url) {
+    /**
+     * Rewrite a sized artwork URL to the HD variant, preserving the source
+     * aspect ratio and crop suffix: a 900x1200bb portrait cover becomes
+     * 1080x1440bb, never 1440x1440cc. Template URLs ({w}x{h}) carry no
+     * aspect, so they are only rewritten when the caller has independently
+     * confirmed the cover is square; otherwise fail open (return null) and
+     * leave the artwork to the host / PlayerArtworkRecovery.
+     */
+    static String hdArtworkUrl(String url) { return hdArtworkUrl(url, false); }
+
+    static String hdArtworkUrl(String url, boolean squareConfirmed) {
         if (url == null || !(url.startsWith("http://") || url.startsWith("https://"))) return null;
-        String out = url.replace("{w}x{h}{c}", MAX_SIZE + "x" + MAX_SIZE + "cc")
-                .replace("{w}x{h}", MAX_SIZE + "x" + MAX_SIZE);
-        if (!out.equals(url)) return out;
-        out = url.replaceFirst("/[0-9]+x[0-9]+[a-z]{2}(\\.[a-z]+)(\\?.*)?$",
-                "/" + MAX_SIZE + "x" + MAX_SIZE + "cc$1$2");
-        if (!out.equals(url)) return out;
-        out = url.replaceFirst("/[0-9]+x[0-9]+", "/" + MAX_SIZE + "x" + MAX_SIZE);
+        if (url.contains("{w}x{h}")) {
+            if (!squareConfirmed) return null;
+            return url.replace("{w}x{h}{c}", MAX_SIZE + "x" + MAX_SIZE + "cc")
+                    .replace("{w}x{h}", MAX_SIZE + "x" + MAX_SIZE);
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("/([0-9]+)x([0-9]+)([a-z]{0,3})(\\.[a-z]+)?(\\?.*)?$").matcher(url);
+        if (!m.find()) return null;
+        int w = Integer.parseInt(m.group(1));
+        int h = Integer.parseInt(m.group(2));
+        if (w <= 0 || h <= 0) return null;
+        int[] scaled = scaledSize(w, h);
+        String suffix = m.group(3) == null ? "" : m.group(3);
+        // "cc" is a square center-crop; keep it only for square sources.
+        if ("cc".equals(suffix) && !isSquareAspect(w, h)) suffix = "bb";
+        String replacement = "/" + scaled[0] + "x" + scaled[1] + suffix
+                + (m.group(4) == null ? "" : m.group(4))
+                + (m.group(5) == null ? "" : m.group(5));
+        String out = url.substring(0, m.start()) + replacement;
         return out.equals(url) ? null : out;
+    }
+
+    /** Aspect within 10% of 1:1 counts as square; anything else is irregular. */
+    static boolean isSquareAspect(int width, int height) {
+        if (width <= 0 || height <= 0) return false;
+        double ratio = (double) width / height;
+        return ratio >= 0.9 && ratio <= 1.1;
+    }
+
+    /** True when two aspect ratios differ by more than ~12%. */
+    static boolean aspectMismatch(int w1, int h1, int w2, int h2) {
+        if (w1 <= 0 || h1 <= 0 || w2 <= 0 || h2 <= 0) return false;
+        double a = (double) w1 / h1;
+        double b = (double) w2 / h2;
+        return Math.abs(a - b) / Math.max(a, b) > 0.12;
     }
 
     /** Observed player request shapes: {typeName, reqW, reqH, decodeSize}. */
@@ -393,6 +492,24 @@ final class HdCoverIntegration {
             {"SPECIFIC_RECTANGLE", 900, 1200, 1200},
             {null, 600, 600, 1272},
     };
+
+    private String buildShapeUrl(String iconUrl, String typeName, int w, int h) {
+        try {
+            if (builderMethod == null || normalizeMethod == null) return null;
+            Object template = normalizeMethod.invoke(null, iconUrl, true);
+            Object type = null;
+            if (typeName != null && builderTypeClass != null && builderTypeClass.isEnum()) {
+                @SuppressWarnings({"unchecked","rawtypes"})
+                Object e = Enum.valueOf((Class) builderTypeClass, typeName);
+                type = e;
+            }
+            if (template instanceof String && (typeName == null || type != null)) {
+                Object built = builderMethod.invoke(null, template, type, w, h);
+                if (built instanceof String) return (String) built;
+            }
+        } catch (Throwable ignored) { }
+        return null;
+    }
 
     private int prefetchShapes(String iconUrl) {
         int done = 0;
@@ -430,8 +547,57 @@ final class HdCoverIntegration {
         return done;
     }
 
+    /**
+     * The Glide entry points below use 1635 obfuscated names
+     * (com.bumptech.glide.a.d / j / H / E(4) / i3l / nj7). Those names are
+     * only verified on host 1635; on any other build (1606-1631 included)
+     * single-letter reflection could mis-hit an unrelated method, so the
+     * Glide prefetch/refill path stays off there (fail-open: the URL
+     * upscale hooks above still apply). Even on 1635 every signature is
+     * validated before first use. Moving these names into PluginProfiles
+     * contracts is the long-term fix once each host build is verified.
+     */
+    private static final long GLIDE_VERIFIED_HOST = 1635L;
+    private Boolean glideBridgeVerified;
+
+    private boolean glideBridgeVerified() {
+        if (glideBridgeVerified != null) return glideBridgeVerified;
+        boolean ok = false;
+        try {
+            if (context.getHostVersionCode() == GLIDE_VERIFIED_HOST) {
+                ClassLoader loader = context.getHostClassLoader();
+                Class<?> glide = loader.loadClass("com.bumptech.glide.a");
+                Method with = glide.getDeclaredMethod("d", Context.class);
+                Class<?> manager = with.getReturnType();
+                Method asBitmap = manager.getDeclaredMethod("j");
+                Class<?> builder = asBitmap.getReturnType();
+                Method load = builder.getDeclaredMethod("H", Object.class);
+                Class<?> target = loader.loadClass("i3l");
+                Method into = null;
+                for (Method m : builder.getDeclaredMethods()) {
+                    if (m.getName().equals("E") && m.getParameterCount() == 4) { into = m; break; }
+                }
+                ok = java.lang.reflect.Modifier.isStatic(with.getModifiers())
+                        && manager != Void.TYPE && builder != Void.TYPE
+                        && builder.isAssignableFrom(load.getReturnType())
+                        && target.isInterface()
+                        && target.getDeclaredMethod("getRequest") != null
+                        && into != null
+                        && into.getParameterTypes()[0].isAssignableFrom(target)
+                        && into.getParameterTypes()[2].isAssignableFrom(builder)
+                        && into.getParameterTypes()[3].isAssignableFrom(java.util.concurrent.Executor.class);
+            }
+        } catch (Throwable ignored) { ok = false; }
+        glideBridgeVerified = ok;
+        if (!ok) log("HD cover: Glide bridge not verified for host "
+                + context.getHostVersionName() + "/" + context.getHostVersionCode()
+                + ", prefetch/refill off (URL upscale only)");
+        return ok;
+    }
+
     /** Load url through the host Glide into a throwaway Target (warms disk/memory cache). */
     private boolean glidePreload(String url, int decodeSize) {
+        if (closed || !glideBridgeVerified()) return false;
         try {
             ClassLoader loader = context.getHostClassLoader();
             Context app = context.getApplication();
@@ -474,7 +640,9 @@ final class HdCoverIntegration {
                     });
             Object executor;
             try {
-                executor = loader.loadClass("nj7").getDeclaredField("a").get(null);
+                Object candidate = loader.loadClass("nj7").getDeclaredField("a").get(null);
+                executor = candidate instanceof java.util.concurrent.Executor
+                        ? candidate : (java.util.concurrent.Executor) mainHandler::post;
             } catch (Throwable e) {
                 executor = (java.util.concurrent.Executor) mainHandler::post;
             }
@@ -760,10 +928,10 @@ final class HdCoverIntegration {
                     }
                 }
             };
-            context.getHooks().observe(
-                    ImageView.class.getDeclaredMethod("setImageDrawable", Drawable.class), observer);
-            context.getHooks().observe(
-                    ImageView.class.getDeclaredMethod("setImageBitmap", Bitmap.class), observer);
+            register(context.getHooks().observe(
+                    ImageView.class.getDeclaredMethod("setImageDrawable", Drawable.class), observer));
+            register(context.getHooks().observe(
+                    ImageView.class.getDeclaredMethod("setImageBitmap", Bitmap.class), observer));
             log("HD cover: cover repair observer installed");
         } catch (Throwable e) {
             log("HD cover: cover repair observer failed (repair off)" + ": " + e);
@@ -776,6 +944,7 @@ final class HdCoverIntegration {
      * on track change, replaces it with the new track's check).
      */
     private void scheduleCoverRepair(long delayMs, boolean force) {
+        if (closed || standaloneHost) return;
         // 1.4.2.12: hard cap. Blank-drawable observer events kept scheduling
         // repair checks after attempts were exhausted (660 repair log lines
         // in one export); track change resets repairAttempts to 0 first.
@@ -796,7 +965,7 @@ final class HdCoverIntegration {
     }
 
     private void repairCover(String mediaId) {
-        if (repairAttempts >= 4) return;
+        if (closed || standaloneHost || repairAttempts >= 4) return;
         try {
             if (mediaId != null && !mediaId.equals(currentMediaId)) {
                 log("repair check skipped: track moved on");
@@ -812,7 +981,11 @@ final class HdCoverIntegration {
                 return;
             }
             String videoGuard = videoGuardReason(view);
-            if (videoGuard != null) {
+            // A nearby TextureView/SurfaceView (background/dynamic layer)
+            // false-positives on plain tracks; if the static cover is
+            // blank, refill anyway (wide MV slot check below still guards
+            // real MV). Blocking here left the cover white ~10s+.
+            if (videoGuard != null && !needsRepair(view.getDrawable())) {
                 log("repair check skipped: video guard " + videoGuard
                         + " (motion artwork/MV, static cover stays host-hidden)");
                 return;
@@ -853,7 +1026,24 @@ final class HdCoverIntegration {
             if (!needsRepair(d)) {
                 log("repair check: forcing HD refill (bmpW cannot prove sharpness)");
             }
-            String url = hdArtworkUrl(currentIconUri);
+            // Irregular (portrait/landscape) covers belong to
+            // PlayerArtworkRecovery: a square refill here would paint over
+            // its aspect-correct card. Only refill a confirmed-square slot
+            // whose current bitmap (if any) is also square.
+            Bitmap currentBitmap = null;
+            Drawable top = topDrawable(d);
+            if (top instanceof BitmapDrawable) currentBitmap = ((BitmapDrawable) top).getBitmap();
+            boolean irregularSlot = !isSquareAspect(view.getWidth(), view.getHeight());
+            boolean irregularBitmap = currentBitmap != null
+                    && !isSquareAspect(currentBitmap.getWidth(), currentBitmap.getHeight());
+            if ((irregularSlot || irregularBitmap) && !needsRepair(d)) {
+                log("repair check skipped: irregular cover slot=" + view.getWidth() + "x" + view.getHeight()
+                        + " bitmap=" + (currentBitmap == null ? "none"
+                                : currentBitmap.getWidth() + "x" + currentBitmap.getHeight())
+                        + " (left to PlayerArtworkRecovery)");
+                return;
+            }
+            String url = hdArtworkUrl(currentIconUri, true);
             if (url == null) {
                 log("repair skipped: no usable current artwork uri, retry in 1.5s");
                 if (++repairAttempts < 4) scheduleCoverRepair(1500, true);
@@ -871,8 +1061,8 @@ final class HdCoverIntegration {
                 // Also catch alpha/visibility blanking: drawable stayed a
                 // 1272 BitmapDrawable while the screen showed no cover.
                 for (long verifyDelay : new long[]{800, 3500, 7000, 12000}) {
-                    mainHandler.postDelayed(() -> {
-                        if (mediaId == null || mediaId.equals(currentMediaId)) {
+                    postDelayed(() -> {
+                        if (!closed && (mediaId == null || mediaId.equals(currentMediaId))) {
                             ImageView v = artworkViewRef == null ? null : artworkViewRef.get();
                             String reason = v == null ? null : hiddenReason(v);
                             if (v != null && videoGuardReason(v) != null) {
@@ -903,6 +1093,7 @@ final class HdCoverIntegration {
 
     /** Host Glide load whose result bitmap is set on the artwork view. */
     private boolean glideLoadInto(ImageView view, String url, String mediaId) {
+        if (closed || !glideBridgeVerified()) return false;
         try {
             ClassLoader loader = context.getHostClassLoader();
             Context app = context.getApplication();
@@ -911,7 +1102,6 @@ final class HdCoverIntegration {
             Object builder = requestManager.getClass().getDeclaredMethod("j").invoke(requestManager);
             builder = builder.getClass().getDeclaredMethod("H", Object.class).invoke(builder, url);
             Class<?> targetClass = loader.loadClass("i3l");
-            int size = 1272;
             final Object[] requestHolder = new Object[1];
             Object target = Proxy.newProxyInstance(loader, new Class<?>[]{targetClass},
                     (proxy, method, args) -> {
@@ -919,7 +1109,7 @@ final class HdCoverIntegration {
                                 && args[0] != null) {
                             try {
                                 args[0].getClass().getDeclaredMethod("c", int.class, int.class)
-                                        .invoke(args[0], size, size);
+                                        .invoke(args[0], view.getWidth(), view.getHeight());
                             } catch (Throwable ignored) { }
                             return null;
                         }
@@ -931,11 +1121,26 @@ final class HdCoverIntegration {
                         if (args != null && args.length >= 1 && args[0] instanceof Bitmap) {
                             Bitmap bmp = (Bitmap) args[0];
                             mainHandler.post(() -> {
+                                if (closed) return;
+                                // Blank cover: accept any aspect; the slot is
+                                // still square only because recovery had no
+                                // drawable to measure, and it re-sizes once
+                                // this bitmap lands. Dropping it left the
+                                // cover white for ~10s (2026-12-29).
+                                if (view.getDrawable() != null
+                                        && aspectMismatch(bmp.getWidth(), bmp.getHeight(),
+                                        view.getWidth(), view.getHeight())) {
+                                    log("repair refill dropped: bitmap aspect "
+                                            + bmp.getWidth() + "x" + bmp.getHeight()
+                                            + " does not match slot " + view.getWidth()
+                                            + "x" + view.getHeight());
+                                    return;
+                                }
                                 if (mediaId != null && !mediaId.equals(currentMediaId)) {
                                     log("repair refill arrived after track change, dropped");
                                     return;
                                 }
-                                if (videoGuardReason(view) != null) {
+                                if (videoGuardReason(view) != null && view.getDrawable() != null) {
                                     log("repair refill dropped: video guard "
                                             + videoGuardReason(view) + " (motion artwork)");
                                     return;
@@ -944,14 +1149,56 @@ final class HdCoverIntegration {
                                     log("repair refill dropped: wide MV slot");
                                     return;
                                 }
+                                final android.graphics.Bitmap coverBmp = bmp;
                                 Drawable cur = view.getDrawable();
-                                if (needsRepair(cur) || bitmapWidth(cur) <= bmp.getWidth()) {
-                                    view.setImageBitmap(bmp);
+                                if (needsRepair(cur) || bitmapWidth(cur) <= coverBmp.getWidth()) {
+                                    view.setImageBitmap(coverBmp);
+                                    // Paused state: no pre-draw pass follows to
+                                    // clear square-slot offsets, so the portrait
+                                    // cover stays shifted right in its card.
+                                    view.setTranslationX(0f);
+                                    view.setTranslationY(0f);
+                                    // MATRIX scaleType + identity matrix draws
+                                    // unscaled at top-left; FIT_CENTER centres.
+                                    view.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+                                    if (view.getDrawable() != null && view.getWidth() > 0) {
+                                        view.getDrawable().setBounds(0, 0,
+                                                view.getWidth(), view.getHeight());
+                                    }
+                                    view.requestLayout();
+                                    view.invalidate();
                                     restoreChain(view);
                                     repairedForMediaId = mediaId;
-                                    diagRefill = bmp.getWidth() + "x" + bmp.getHeight();
+                                    diagRefill = coverBmp.getWidth() + "x" + coverBmp.getHeight();
                                     log("HD cover: repaired cover with HD artwork "
                                             + diagRefill);
+                                    log("refill bitmap density=" + coverBmp.getDensity()
+                                            + " leftPixel=" + Integer.toHexString(coverBmp.getPixel(2, coverBmp.getHeight() / 2))
+                                            + " midPixel=" + Integer.toHexString(coverBmp.getPixel(coverBmp.getWidth() / 2, coverBmp.getHeight() / 2))
+                                            + " uriTail=" + (currentIconUri == null ? "null"
+                                                : currentIconUri.substring(Math.max(0, currentIconUri.length() - 40))));
+                                    view.postDelayed(() -> {
+                                        android.view.ViewParent par = view.getParent();
+                                        StringBuilder sb = new StringBuilder("refill geometry view=")
+                                                .append(view.getWidth()).append("x").append(view.getHeight())
+                                                .append(" left=").append(view.getLeft())
+                                                .append(" transX=").append(view.getTranslationX())
+                                                .append(" scaleType=").append(view.getScaleType())
+                                                .append(" padL=").append(view.getPaddingLeft())
+                                                .append(" bounds=").append(view.getDrawable() == null ? "null"
+                                                        : view.getDrawable().getBounds().toShortString())
+                                                .append(" matrix=").append(view.getImageMatrix().toShortString());
+                                        for (int i = 0; i < 3 && par instanceof android.view.View; i++) {
+                                            android.view.View pv = (android.view.View) par;
+                                            sb.append(" <").append(pv.getClass().getSimpleName())
+                                                    .append(" ").append(pv.getWidth()).append("x").append(pv.getHeight())
+                                                    .append(" left=").append(pv.getLeft())
+                                                    .append(" transX=").append(pv.getTranslationX())
+                                                    .append(" scaleX=").append(pv.getScaleX()).append(">");
+                                            par = pv.getParent();
+                                        }
+                                        log(sb.toString());
+                                    }, 600);
                                 } else {
                                     log("repair refill not needed, current cover already HD");
                                 }
@@ -965,7 +1212,9 @@ final class HdCoverIntegration {
                     });
             Object executor;
             try {
-                executor = loader.loadClass("nj7").getDeclaredField("a").get(null);
+                Object candidate = loader.loadClass("nj7").getDeclaredField("a").get(null);
+                executor = candidate instanceof java.util.concurrent.Executor
+                        ? candidate : (java.util.concurrent.Executor) mainHandler::post;
             } catch (Throwable e) {
                 executor = (java.util.concurrent.Executor) mainHandler::post;
             }
@@ -1056,7 +1305,7 @@ final class HdCoverIntegration {
                 Class<?> kt = loader.loadClass("dev.amenhancer.module.hook.StandaloneArtworkKt");
                 Method sized = kt.getDeclaredMethod("sizedArtwork", String.class, int.class);
                 sized.setAccessible(true);
-                context.getHooks().observe(sized, new PluginObserver() {
+                register(context.getHooks().observe(sized, new PluginObserver() {
                     @Override public void after(PluginObservation call) {
                         try {
                             Object[] a = call.getArguments();
@@ -1067,12 +1316,12 @@ final class HdCoverIntegration {
                                     + (r instanceof String ? urlSizeSegment((String) r) : "unknown");
                         } catch (Throwable ignored) { }
                     }
-                });
+                }));
                 Class<?> state = loader.loadClass(
                         "dev.amenhancer.player.contract.PlayerArtworkState");
                 Method getBitmap = state.getDeclaredMethod("getBitmap");
                 getBitmap.setAccessible(true);
-                context.getHooks().observe(getBitmap, new PluginObserver() {
+                register(context.getHooks().observe(getBitmap, new PluginObserver() {
                     @Override public void after(PluginObservation call) {
                         try {
                             Object r = call.getResult();
@@ -1082,7 +1331,7 @@ final class HdCoverIntegration {
                             }
                         } catch (Throwable ignored) { }
                     }
-                });
+                }));
                 diagStandaloneHooked = true;
                 log("HD cover: standalone artwork diag hooked (sizedArtwork+getBitmap)");
                 return;
@@ -1096,12 +1345,15 @@ final class HdCoverIntegration {
             try {
                 Class<?> builderClass = loader.loadClass(pair[0]);
                 Class<?> typeClass = loader.loadClass(pair[1]);
+                if (!typeClass.isEnum()) continue;
                 Method build = builderClass.getDeclaredMethod(
                         "k", String.class, typeClass, int.class, int.class);
-                if (build.getReturnType() != String.class) continue;
+                if (build.getReturnType() != String.class
+                        || !java.lang.reflect.Modifier.isStatic(build.getModifiers())) continue;
                 Method normalize = builderClass.getDeclaredMethod(
                         "b", String.class, boolean.class);
-                if (normalize.getReturnType() != String.class) continue;
+                if (normalize.getReturnType() != String.class
+                        || !java.lang.reflect.Modifier.isStatic(normalize.getModifiers())) continue;
                 builderTypeClass = typeClass;
                 build.setAccessible(true);
                 normalize.setAccessible(true);

@@ -41,13 +41,14 @@ internal data class MediaSettings(
     val lyricGetter: Boolean = false,
     /** Monet theme mode: OFF, COVER (controls only), or SYSTEM (global, excluding Player & Lyrics). */
     val monetMode: MonetMode = MonetMode.OFF,
-    /** Integrated HD cover (standalone 1.0.7). Default on. */
-    val hdCover: Boolean = true,
-    /** Also upscale home-page artwork (>=500px); off = player only (>=850px). Default on. */
-    val hdCoverHome: Boolean = true,
-    val artistGpuFix: Boolean = true,
-    /** Downgrade AM++ Fantastic lyric missing-listener red error. Default on. */
-    val fantasticLogGuard: Boolean = true,
+    /** Integrated HD cover (standalone 1.0.7). Default off (opt-in, like every other feature;
+     *  users with the standalone HD-cover plugin must not get double hooks on upgrade). */
+    val hdCover: Boolean = false,
+    /** Also upscale home-page artwork (>=500px); off = player only (>=850px). Default off. */
+    val hdCoverHome: Boolean = false,
+    val artistGpuFix: Boolean = false,
+    /** Downgrade AM++ Fantastic lyric missing-listener red error. Default off. */
+    val fantasticLogGuard: Boolean = false,
 ) {
     fun encode() = JSONObject().apply {
         put("lyricon", lyricon); put("ios_controls", iosControls)
@@ -93,10 +94,10 @@ internal data class MediaSettings(
                 json.opt("super_lyric") as? Boolean ?: false,
                 json.opt("lyric_getter") as? Boolean ?: false,
                 monetMode,
-                json.opt("hd_cover") as? Boolean ?: true,
-                json.opt("hd_cover_home") as? Boolean ?: true,
-                json.opt("artist_gpu_fix") as? Boolean ?: true,
-                json.opt("fantastic_log_guard") as? Boolean ?: true,
+                json.opt("hd_cover") as? Boolean ?: false,
+                json.opt("hd_cover_home") as? Boolean ?: false,
+                json.opt("artist_gpu_fix") as? Boolean ?: false,
+                json.opt("fantastic_log_guard") as? Boolean ?: false,
             )
         }
     }
