@@ -110,17 +110,17 @@ internal class LyriconIntegration(
             }
             maybeScheduleRetry = {
                 if (scope.isActive) {
-                    if (state.currentHasTranslation || !state.translationSelected) {
+                    if (state.translationComplete || !state.translationSelected) {
                         cancelRetry()
                     } else {
                         val delay = translationRetry.onLyrics(state.currentId, state.hasLyrics,
-                            state.currentHasTranslation, state.translationSelected)
+                            state.translationComplete, state.translationSelected)
                         if (delay != null) {
                             val runnable = object : Runnable {
                                 override fun run() {
                                     if (!scope.isActive) return
                                     if (translationRetry.onRetryFired(state.currentId, state.hasLyrics,
-                                            state.currentHasTranslation, state.translationSelected)) {
+                                            state.translationComplete, state.translationSelected)) {
                                         MediaRuntime.log("lyricon: translation retry " +
                                             "${translationRetry.attemptsUsed}/${LyriconTranslationRetry.MAX_ATTEMPTS} " +
                                             "song=${state.currentId}")
@@ -206,7 +206,7 @@ internal class LyriconIntegration(
                 override fun onReceive(context: Context?, intent: Intent?) {
                     val id = intent?.getLongExtra("song_id", -1L)?.takeIf { it > 0 }?.toString() ?: return
                     main.postDelayed({
-                        if (!scope.isActive || id != state.currentId || state.currentHasTranslation) return@postDelayed
+                        if (!scope.isActive || id != state.currentId || state.translationComplete) return@postDelayed
                         MediaRuntime.log("lyricon: tcrrry lyrics published notice song=$id, re-capturing installed")
                         cancelRetry()
                         translationRetry.resetAttempts(id)

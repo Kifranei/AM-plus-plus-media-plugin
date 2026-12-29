@@ -21,6 +21,7 @@ internal class LyriconSongState(
         val updatedAtMs: Long,
         val hasTranslation: Boolean,
         val hasTranslationText: Boolean,
+        val translationRatio: Float,
         val hasWordTiming: Boolean,
     )
 
@@ -36,6 +37,8 @@ internal class LyriconSongState(
     /** True when the current track's cached lyrics carry actual translation text (roma does not count). */
     val currentHasTranslation: Boolean get() = metadata?.id?.let(songs::get)?.hasTranslationText == true
     val translationSelected: Boolean get() = auxiliary.translation
+    /** Partial translation (e.g. 14/56 lines) still needs retry; toggling translation in Tcrrry used to be required to complete it (2026-12-29). */
+    val translationComplete: Boolean get() = (metadata?.id?.let(songs::get)?.translationRatio ?: 0f) >= 0.5f
 
     fun auxiliary(selection: LyriconAuxiliarySelection) {
         if (selection == auxiliary) return
@@ -137,6 +140,7 @@ internal class LyriconSongState(
             updatedAtMs = now,
             hasTranslation = lines.any { !it.translation.isNullOrBlank() || !it.roma.isNullOrBlank() },
             hasTranslationText = lines.any { !it.translation.isNullOrBlank() },
+            translationRatio = if (lines.isEmpty()) 0f else lines.count { !it.translation.isNullOrBlank() }.toFloat() / lines.size,
             hasWordTiming = lines.any { !it.words.isNullOrEmpty() },
         )
     }
