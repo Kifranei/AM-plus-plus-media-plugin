@@ -118,16 +118,12 @@ final class HdCoverIntegration implements AutoCloseable {
     private Method normalizeMethod;
     private Class<?> builderTypeClass;
 
-    // ---- 1.0.4 self diagnostics log ----
-    private static final int LOG_MAX_LINES = 300;
-    private final java.util.ArrayDeque<String> logBuffer = new java.util.ArrayDeque<>();
     private final Set<String> loggedArtworkCombos = new LinkedHashSet<>();
     private volatile String currentTitle;
 
-    /** Forward to host log. Must be context.log(...), never log(...) recursion. */
+    /** Single sink: diagLog (FileLogger). Writing context.log too duplicated every line. */
     private void log(String message) {
         try { diagLog.accept(message); } catch (Throwable ignored) { }
-        try { if (context != null) context.log(message, null); } catch (Throwable ignored) { }
     }
 
     /** Log each distinct artwork request shape once (type + size -> scaled / skipped). */
@@ -444,28 +440,46 @@ final class HdCoverIntegration implements AutoCloseable {
      * confirmed the cover is square; otherwise fail open (return null) and
      * leave the artwork to the host / PlayerArtworkRecovery.
      */
-    static String hdArtworkUrl(String url) { return hdArtworkUrl(url, false); }
+    static String hdArtworkUrl(String url) { return hdArtworkUrl(url, false, false); }
 
+    /** Cover-repair refill: an unconfirmed shape (blank/placeholder or
+     *  irregular slot) must never keep a square "cc" crop, even when the
+     *  icon URL itself carries an explicit square NxNcc segment. */
     static String hdArtworkUrl(String url, boolean squareConfirmed) {
+        return hdArtworkUrl(url, squareConfirmed, true);
+    }
+
+    private static String hdArtworkUrl(String url, boolean squareConfirmed, boolean refill) {
         if (url == null || !(url.startsWith("http://") || url.startsWith("https://"))) return null;
         if (url.contains("{w}x{h}")) {
             if (!squareConfirmed) return null;
-            return url.replace("{w}x{h}{c}", MAX_SIZE + "x" + MAX_SIZE + "cc")
-                    .replace("{w}x{h}", MAX_SIZE + "x" + MAX_SIZE);
+            // bb = bounded box (fit inside, aspect preserved), never cc:
+            // a template carries no aspect, so center-cropping it square
+            // would cut an irregular cover whose shape is not yet known.
+            return url.replace("{w}x{h}{c}", MAX_SIZE + "x" + MAX_SIZE + "bb")
+                    .replace("{w}x{h}", MAX_SIZE + "x" + MAX_SIZE + "bb");
         }
+        // Sized segment, optionally with a quality suffix (-60) after the
+        // crop letters: /600x600bb-60.jpg, /900x1200-60.jpg.
         java.util.regex.Matcher m = java.util.regex.Pattern
-                .compile("/([0-9]+)x([0-9]+)([a-z]{0,3})(\\.[a-z]+)?(\\?.*)?$").matcher(url);
-        if (!m.find()) return null;
+                .compile("/([0-9]+)x([0-9]+)([a-z]{0,3})(-[0-9]+)?(\\.[a-z]+)?(\\?.*)?$").matcher(url);
+        if (!m.find()) {
+            // No explicit NxN segment: a confirmed-square cover can still
+            // be refilled from its original URL (host default size) rather
+            // than skipping repair entirely. Unconfirmed shape: fail open.
+            return squareConfirmed ? url : null;
+        }
         int w = Integer.parseInt(m.group(1));
         int h = Integer.parseInt(m.group(2));
         if (w <= 0 || h <= 0) return null;
         int[] scaled = scaledSize(w, h);
         String suffix = m.group(3) == null ? "" : m.group(3);
         // "cc" is a square center-crop; keep it only for square sources.
-        if ("cc".equals(suffix) && !isSquareAspect(w, h)) suffix = "bb";
+        if ("cc".equals(suffix) && (!isSquareAspect(w, h) || (refill && !squareConfirmed))) suffix = "bb";
         String replacement = "/" + scaled[0] + "x" + scaled[1] + suffix
                 + (m.group(4) == null ? "" : m.group(4))
-                + (m.group(5) == null ? "" : m.group(5));
+                + (m.group(5) == null ? "" : m.group(5))
+                + (m.group(6) == null ? "" : m.group(6));
         String out = url.substring(0, m.start()) + replacement;
         return out.equals(url) ? null : out;
     }
@@ -579,9 +593,10 @@ final class HdCoverIntegration implements AutoCloseable {
                 }
                 ok = java.lang.reflect.Modifier.isStatic(with.getModifiers())
                         && manager != Void.TYPE && builder != Void.TYPE
-                        && builder.isAssignableFrom(load.getReturnType())
+                        && (builder.isAssignableFrom(load.getReturnType())
+                            || load.getReturnType().isAssignableFrom(builder))
                         && target.isInterface()
-                        && target.getDeclaredMethod("getRequest") != null
+                        && target.getMethod("getRequest") != null
                         && into != null
                         && into.getParameterTypes()[0].isAssignableFrom(target)
                         && into.getParameterTypes()[2].isAssignableFrom(builder)
@@ -1043,7 +1058,18 @@ final class HdCoverIntegration implements AutoCloseable {
                         + " (left to PlayerArtworkRecovery)");
                 return;
             }
-            String url = hdArtworkUrl(currentIconUri, true);
+            // Blank/placeholder state must not assume square: only a
+            // non-blank square slot+bitmap confirms the shape. Irregular
+            // or blank covers still refill from a sized URL (aspect
+            // preserved by hdArtworkUrl); a template URL then yields null
+            // and the host loads it, instead of a square center-crop.
+            boolean squareConfirmed = !irregularSlot && !irregularBitmap && !needsRepair(d);
+            String url = hdArtworkUrl(currentIconUri, squareConfirmed);
+            if (url == null && squareConfirmed) {
+                // No usable size segment: ask the host builder for an
+                // exact bounded-box shape instead of giving up.
+                url = buildShapeUrl(currentIconUri, "BOUNDED_BOX", MAX_SIZE, MAX_SIZE);
+            }
             if (url == null) {
                 log("repair skipped: no usable current artwork uri, retry in 1.5s");
                 if (++repairAttempts < 4) scheduleCoverRepair(1500, true);
@@ -1172,33 +1198,6 @@ final class HdCoverIntegration implements AutoCloseable {
                                     diagRefill = coverBmp.getWidth() + "x" + coverBmp.getHeight();
                                     log("HD cover: repaired cover with HD artwork "
                                             + diagRefill);
-                                    log("refill bitmap density=" + coverBmp.getDensity()
-                                            + " leftPixel=" + Integer.toHexString(coverBmp.getPixel(2, coverBmp.getHeight() / 2))
-                                            + " midPixel=" + Integer.toHexString(coverBmp.getPixel(coverBmp.getWidth() / 2, coverBmp.getHeight() / 2))
-                                            + " uriTail=" + (currentIconUri == null ? "null"
-                                                : currentIconUri.substring(Math.max(0, currentIconUri.length() - 40))));
-                                    view.postDelayed(() -> {
-                                        android.view.ViewParent par = view.getParent();
-                                        StringBuilder sb = new StringBuilder("refill geometry view=")
-                                                .append(view.getWidth()).append("x").append(view.getHeight())
-                                                .append(" left=").append(view.getLeft())
-                                                .append(" transX=").append(view.getTranslationX())
-                                                .append(" scaleType=").append(view.getScaleType())
-                                                .append(" padL=").append(view.getPaddingLeft())
-                                                .append(" bounds=").append(view.getDrawable() == null ? "null"
-                                                        : view.getDrawable().getBounds().toShortString())
-                                                .append(" matrix=").append(view.getImageMatrix().toShortString());
-                                        for (int i = 0; i < 3 && par instanceof android.view.View; i++) {
-                                            android.view.View pv = (android.view.View) par;
-                                            sb.append(" <").append(pv.getClass().getSimpleName())
-                                                    .append(" ").append(pv.getWidth()).append("x").append(pv.getHeight())
-                                                    .append(" left=").append(pv.getLeft())
-                                                    .append(" transX=").append(pv.getTranslationX())
-                                                    .append(" scaleX=").append(pv.getScaleX()).append(">");
-                                            par = pv.getParent();
-                                        }
-                                        log(sb.toString());
-                                    }, 600);
                                 } else {
                                     log("repair refill not needed, current cover already HD");
                                 }

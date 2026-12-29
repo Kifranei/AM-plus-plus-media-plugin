@@ -295,4 +295,47 @@ class LyriconSongStateTest {
         assertEquals("installed line", output.last()?.lyrics?.single()?.text)
         assertFalse(state.currentHasTranslation)
     }
+
+    @Test fun `partial translation accepts fuller retry and ui build upgrade`() {
+        val output = mutableListOf<Song?>()
+        val state = LyriconSongState(output::add)
+        state.auxiliary(LyriconAuxiliarySelection(translation = true))
+        state.metadata(Song(id = "1"))
+        fun song(translated: Int) = Song(id = "1", lyrics = (0 until 4).map { i ->
+            RichLyricLine(text = "line$i", translation = if (i < translated) "译$i" else null)
+        })
+        // Installed snapshot with partial translation (1/4).
+        state.lyrics(song(1), LyriconLyricSource.INSTALLED)
+        assertFalse(state.translationComplete)
+        // Retry through the request model brings the full translation:
+        // presence of some translation must not reject the upgrade.
+        state.lyrics(song(4), LyriconLyricSource.REQUEST_MODEL)
+        assertTrue(state.translationComplete)
+        assertEquals("译3", output.last()?.lyrics?.last()?.translation)
+
+        // Same for a UI_BUILD upgrade over a partial installed snapshot,
+        // and a same/lower ratio UI snapshot must not churn it back.
+        val state2 = LyriconSongState(output::add)
+        state2.auxiliary(LyriconAuxiliarySelection(translation = true))
+        state2.metadata(Song(id = "1"))
+        state2.lyrics(song(1), LyriconLyricSource.INSTALLED)
+        state2.lyrics(song(3), LyriconLyricSource.UI_BUILD)
+        assertEquals("译2", output.last()?.lyrics?.get(2)?.translation)
+        state2.lyrics(song(1), LyriconLyricSource.UI_BUILD)
+        assertEquals("译2", output.last()?.lyrics?.get(2)?.translation)
+    }
+
+    @Test fun `roma filled subtitle counts complete when pronunciation selected`() {
+        val output = mutableListOf<Song?>()
+        val state = LyriconSongState(output::add)
+        state.auxiliary(LyriconAuxiliarySelection(translation = true, pronunciation = true))
+        state.metadata(Song(id = "1"))
+        state.lyrics(Song(id = "1", lyrics = listOf(
+            RichLyricLine(text = "字", roma = "zi"),
+            RichLyricLine(text = "词", roma = "ci"),
+        )), LyriconLyricSource.INSTALLED)
+        assertFalse(state.translationComplete)
+        assertTrue(state.subtitleComplete)
+        assertTrue(state.pronunciationSelected)
+    }
 }

@@ -32,10 +32,28 @@ class HdCoverDiagTest {
             HdCoverIntegration.hdArtworkUrl("https://example.com/a/900x1200cc.jpg"))
     }
 
+    @Test fun hdArtworkUrlRefillNeverKeepsSquareCropUnconfirmed() {
+        // Blank/irregular refill: explicit square cc URL must not crop an
+        // irregular cover whose real shape is not yet known.
+        assertEquals("https://example.com/a/1440x1440bb.jpg",
+            HdCoverIntegration.hdArtworkUrl("https://example.com/a/600x600cc.jpg", false))
+        assertEquals("https://example.com/a/1440x1440bb-60.jpg",
+            HdCoverIntegration.hdArtworkUrl("https://example.com/a/600x600cc-60.jpg", false))
+        // Confirmed square refill keeps cc.
+        assertEquals("https://example.com/a/1440x1440cc.jpg",
+            HdCoverIntegration.hdArtworkUrl("https://example.com/a/600x600cc.jpg", true))
+        // Request-path upscale (one-arg) is unchanged: original request was cc.
+        assertEquals("https://example.com/a/1440x1440cc.jpg",
+            HdCoverIntegration.hdArtworkUrl("https://example.com/a/600x600cc.jpg"))
+    }
+
     @Test fun hdArtworkUrlTemplateNeedsSquareConfirmation() {
         assertNull(HdCoverIntegration.hdArtworkUrl("https://example.com/a/{w}x{h}{c}.jpg"))
-        assertEquals("https://example.com/a/1440x1440cc.jpg",
+        // Template rewrites to bounded-box, never square center-crop.
+        assertEquals("https://example.com/a/1440x1440bb.jpg",
             HdCoverIntegration.hdArtworkUrl("https://example.com/a/{w}x{h}{c}.jpg", true))
+        assertEquals("https://example.com/a/1440x1440bb.jpg",
+            HdCoverIntegration.hdArtworkUrl("https://example.com/a/{w}x{h}.jpg", true))
         assertNull(HdCoverIntegration.hdArtworkUrl(null))
         assertNull(HdCoverIntegration.hdArtworkUrl("https://example.com/a.jpg"))
     }
@@ -67,5 +85,18 @@ class HdCoverDiagTest {
         org.junit.Assert.assertTrue(HdCoverIntegration.shouldUpscale(true, true, 1272))
         org.junit.Assert.assertFalse(HdCoverIntegration.shouldUpscale(false, false, 1272))
         org.junit.Assert.assertFalse(HdCoverIntegration.shouldUpscale(true, true, 300))
+    }
+
+    @Test fun hdArtworkUrlQualitySuffixAndNoSizeSegment() {
+        // -60 quality suffix after crop letters / bare size is preserved.
+        assertEquals("https://example.com/a/1440x1440bb-60.jpg",
+            HdCoverIntegration.hdArtworkUrl("https://example.com/a/600x600bb-60.jpg"))
+        assertEquals("https://example.com/a/1080x1440-60.jpg?x=1",
+            HdCoverIntegration.hdArtworkUrl("https://example.com/a/900x1200-60.jpg?x=1"))
+        // No explicit NxN: confirmed-square refills from the original URL,
+        // unconfirmed shape fails open.
+        assertEquals("https://example.com/a/cover.jpg",
+            HdCoverIntegration.hdArtworkUrl("https://example.com/a/cover.jpg", true))
+        assertNull(HdCoverIntegration.hdArtworkUrl("https://example.com/a/cover.jpg"))
     }
 }

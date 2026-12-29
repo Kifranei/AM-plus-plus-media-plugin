@@ -23,7 +23,7 @@ final class FantasticLyricLogGuard implements AutoCloseable {
   FantasticLyricLogGuard g = new FantasticLyricLogGuard();
   g.installed = g.hook();
   if (g.installed) g.scope.activate();
-  FileLogger.INSTANCE.log("FANTASTICGUARD", "fix installed 1.4.2.14 hooked=" + g.installed);
+  FileLogger.INSTANCE.log("FANTASTICGUARD", "fix installed hooked=" + g.installed);
   return g;
  }
  private boolean hook() {

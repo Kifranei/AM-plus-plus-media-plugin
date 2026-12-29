@@ -65,7 +65,11 @@ internal fun MiuixSettingsPage(
     val monetModes = MonetMode.values()
     val monetLabels = listOf(text.monetOff, text.monetCover, text.monetSystem)
     val currentMonetIndex = monetModes.indexOf(state.monetMode).coerceAtLeast(0)
-    fun supported(feature: String) = featureSupport[feature] ?: true
+    // Empty map = caller did not restrict features (all supported). A
+    // non-empty map is an allow-list: unlisted features (e.g. lyricon in
+    // standalone-player mode) must stay hidden, not default to visible.
+    fun supported(feature: String) =
+        if (featureSupport.isEmpty()) true else (featureSupport[feature] ?: false)
 
     val listState = rememberLazyListState()
     LaunchedEffect(Unit) {
@@ -239,15 +243,6 @@ internal fun MiuixSettingsPage(
                             title = text.fantasticLogGuard,
                             summary = text.fantasticLogGuardDescription,
                         )
-                    }
-                }
-
-                item("save") {
-                    Button(
-                        onClick = { onPersist(state) },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(text = text.save)
                     }
                 }
 

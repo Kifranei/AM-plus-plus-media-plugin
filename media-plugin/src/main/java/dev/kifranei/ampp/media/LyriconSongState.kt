@@ -22,6 +22,7 @@ internal class LyriconSongState(
         val hasTranslation: Boolean,
         val hasTranslationText: Boolean,
         val translationRatio: Float,
+        val subtitleRatio: Float,
         val hasWordTiming: Boolean,
     )
 
@@ -37,6 +38,11 @@ internal class LyriconSongState(
     /** True when the current track's cached lyrics carry actual translation text (roma does not count). */
     val currentHasTranslation: Boolean get() = metadata?.id?.let(songs::get)?.hasTranslationText == true
     val translationSelected: Boolean get() = auxiliary.translation
+    val pronunciationSelected: Boolean get() = auxiliary.pronunciation
+    /** Published subtitle slot already filled (translation, or roma when both
+     *  translation and pronunciation are selected): no retry needed. */
+    val subtitleComplete: Boolean get() =
+        (metadata?.id?.let(songs::get)?.subtitleRatio ?: 0f) >= 0.5f
     /** Partial translation (e.g. 14/56 lines) still needs retry; toggling translation in Tcrrry used to be required to complete it (2026-12-29). */
     val translationComplete: Boolean get() = (metadata?.id?.let(songs::get)?.translationRatio ?: 0f) >= 0.5f
 
@@ -66,6 +72,21 @@ internal class LyriconSongState(
         if (id == currentId) sendCurrent()
     }
 
+    /** Merge Tcrrry's full translation track (index -> text) into cached lyrics. */
+    fun mergeTranslations(id: String, translations: Map<Int, String>) {
+        val existing = songs[id] ?: return
+        val lines = existing.song.lyrics.orEmpty()
+        if (lines.isEmpty() || translations.isEmpty()) return
+        val merged = lines.mapIndexed { index, line ->
+            val text = translations[index]
+            if (text.isNullOrBlank() || !line.translation.isNullOrBlank()) line
+            else line.copy(translation = text)
+        }
+        if (merged == lines) return
+        songs[id] = toCached(existing.song.copy(lyrics = merged), existing.source, clock())
+        if (id == currentId) sendCurrent()
+    }
+
     private fun shouldAccept(existing: CachedLyrics?, incoming: CachedLyrics, now: Long): Boolean {
         if (existing == null) return true
         val existingNonEmpty = !existing.song.lyrics.isNullOrEmpty()
@@ -77,6 +98,10 @@ internal class LyriconSongState(
         val losesWordTiming = existing.hasWordTiming && !incoming.hasWordTiming
         val isDowngrade = losesTranslation || losesWordTiming
         val sameContent = sameLyricText(existing.song, incoming.song)
+        // Same text with a lower translation ratio is always a downgrade,
+        // whichever source it arrives from (partial -> fuller is the
+        // upgrade path above; fuller -> partial must not churn back).
+        if (sameContent && incoming.translationRatio < existing.translationRatio) return false
 
         return when (incoming.source) {
             LyriconLyricSource.REQUEST_MODEL -> {
@@ -85,8 +110,11 @@ internal class LyriconSongState(
                     // after an installed/UI snapshot already landed without translation.
                     // Let that retry upgrade the same text with translation, but
                     // never replace different lyrics or lose existing word timing.
-                    return sameContent && incoming.hasTranslationText &&
-                        !existing.hasTranslationText && !losesWordTiming
+                    // Ratio, not mere presence: a partial translation
+                    // (e.g. 14/56) must still accept the fuller retry.
+                    return sameContent &&
+                        incoming.translationRatio > existing.translationRatio &&
+                        !losesWordTiming
                 }
                 if (sameContent && isDowngrade) return false
                 !(withinRaceWindow && isDowngrade)
@@ -98,7 +126,8 @@ internal class LyriconSongState(
                 // UI_BUILD downgrade or churn an already-installed snapshot.
                 if (existing.source == LyriconLyricSource.INSTALLED) {
                     if (isDowngrade) return false
-                    if (sameContent && !(incoming.hasTranslation && !existing.hasTranslation)) return false
+                    if (sameContent &&
+                        incoming.translationRatio <= existing.translationRatio) return false
                     return true
                 }
                 if (sameContent && isDowngrade) return false
@@ -141,6 +170,9 @@ internal class LyriconSongState(
             hasTranslation = lines.any { !it.translation.isNullOrBlank() || !it.roma.isNullOrBlank() },
             hasTranslationText = lines.any { !it.translation.isNullOrBlank() },
             translationRatio = if (lines.isEmpty()) 0f else lines.count { !it.translation.isNullOrBlank() }.toFloat() / lines.size,
+            subtitleRatio = if (lines.isEmpty()) 0f else lines.count {
+                !it.translation.isNullOrBlank() || !it.roma.isNullOrBlank()
+            }.toFloat() / lines.size,
             hasWordTiming = lines.any { !it.words.isNullOrEmpty() },
         )
     }

@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** SDK v1 entry; registration, resources and configuration belong to this ZIP. */
 /** Shown in diagnostics; kept in sync with media-plugin/plugin.json by PluginProfileSelectionTest. */
-internal const val PLUGIN_BUILD = "1.4.9/31"
+internal const val PLUGIN_BUILD = "1.4.9.2/33"
 
 class MediaIntegrationsPlugin : AmppPlugin() {
     private lateinit var runtime: PluginContext
@@ -71,10 +71,6 @@ class MediaIntegrationsPlugin : AmppPlugin() {
         runCatching {
             val diag = ArtworkAspectDiag.install(runtime)
             runtime.onClose { runCatching { diag.close() } }
-        }
-        runCatching {
-            val gpuDiag = ArtistPageGpuDiag.install(app)
-            runtime.onClose { runCatching { gpuDiag.close() } }
         }
         val loader = runtime.hostClassLoader
         val build = TargetBuild(runtime.hostPackageName, runtime.hostVersionName, runtime.hostVersionCode)

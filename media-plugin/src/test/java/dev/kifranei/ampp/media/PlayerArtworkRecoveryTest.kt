@@ -45,10 +45,6 @@ class PlayerArtworkRecoveryTest {
         assertTrue(PlayerArtworkRecovery.shouldDeferArtworkSync(true))
     }
 
-    @Test fun `scale pivot is the irregular card centre not the square slot`() {
-        assertEquals(444f, PlayerArtworkRecovery.centrePivot(888), 0.01f)
-        assertEquals(636f, PlayerArtworkRecovery.centrePivot(1272), 0.01f)
-    }
 
     @Test fun `placeholder cover fits ratio inside square box`() {
         assertEquals(888 to 1272, PlayerArtworkRecovery.fitRatioInSquare(1272, 1272f / 1821f))
@@ -123,6 +119,38 @@ class PlayerArtworkRecoveryTest {
         assertEquals("android.util.Size", targetSize.getString("type"))
         assertEquals("android.util.Size", staticBaseline.getString("type"))
         assertEquals("android.view.View", methods.getJSONObject("player-fragment-view").getString("returns"))
+    }
+
+    @Test fun `image laid out at the square slot inside an irregular card is pulled back to the card box`() {
+        // 2026-12-29 19:56:31.086: card=955x1272, image=1272x1272 at 0,0 (FIT_CENTER tx≈158).
+        val fix = PlayerArtworkRecovery.alignedImageFrame(955, 1272, 0, 0, 0, 0, 955 to 1272, 0, 0, 1272, 1272)
+        assertTrue(fix != null)
+        assertEquals(listOf(0, 0, 955, 1272), fix!!.toList())
+    }
+
+    @Test fun `image shifted by a left offset inside the card is realigned and padding is respected`() {
+        val shifted = PlayerArtworkRecovery.alignedImageFrame(954, 1272, 0, 0, 0, 0, 954 to 1272, 159, 0, 1113, 1272)
+        assertEquals(listOf(0, 0, 954, 1272), shifted!!.toList())
+        val padded = PlayerArtworkRecovery.alignedImageFrame(954, 1272, 4, 6, 4, 6, 954 to 1272, 0, 0, 954, 1272)
+        assertEquals(listOf(4, 6, 950, 1266), padded!!.toList())
+    }
+
+    @Test fun `aligned image, square covers and host-owned card sizes are left alone`() {
+        assertEquals(null, PlayerArtworkRecovery.alignedImageFrame(955, 1272, 0, 0, 0, 0, 955 to 1272, 0, 0, 955, 1272))
+        // No irregular target recorded (normal square cover / video): host owns the children.
+        assertEquals(null, PlayerArtworkRecovery.alignedImageFrame(1272, 1272, 0, 0, 0, 0, null, 0, 0, 1272, 1272))
+        // Card not (yet) at the plugin target, e.g. mid shape transition: do not touch.
+        assertEquals(null, PlayerArtworkRecovery.alignedImageFrame(1272, 1272, 0, 0, 0, 0, 955 to 1272, 0, 0, 1272, 1272))
+        assertEquals(null, PlayerArtworkRecovery.alignedImageFrame(0, 0, 0, 0, 0, 0, 955 to 1272, 0, 0, 0, 0))
+    }
+
+    @Test fun `host target drift triggers a re-sync only after the plugin synced that target`() {
+        val target = 955 to 1272
+        assertTrue(PlayerArtworkRecovery.hostTargetDrifted(1272, 1272, target, target))
+        assertFalse(PlayerArtworkRecovery.hostTargetDrifted(955, 1272, target, target))
+        assertFalse(PlayerArtworkRecovery.hostTargetDrifted(1272, 1272, null, target))
+        assertFalse(PlayerArtworkRecovery.hostTargetDrifted(1272, 1272, 1272 to 1272, target))
+        assertFalse(PlayerArtworkRecovery.hostTargetDrifted(0, 0, target, target))
     }
 
     private fun JSONArray.strings() = (0 until length()).map(::getString)

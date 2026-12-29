@@ -94,6 +94,7 @@ internal class LyriconIntegration(
                 retryRunnable = null
                 translationRetry.cancelPending()
             }
+            scope.onClose { cancelRetry() }
             fun request(force: Boolean = false) {
                 val current = currentSong.current() ?: return
                 val id = current.details.appleMusicId.toString()
@@ -110,17 +111,24 @@ internal class LyriconIntegration(
             }
             maybeScheduleRetry = {
                 if (scope.isActive) {
-                    if (state.translationComplete || !state.translationSelected) {
+                    // Translation+pronunciation both selected and the subtitle
+                    // slot is already filled with roma: retrying for
+                    // translation text the user may never see is wasted work.
+                    val subtitleSatisfied = state.translationComplete ||
+                        (state.pronunciationSelected && state.subtitleComplete)
+                    if (subtitleSatisfied || !state.translationSelected) {
                         cancelRetry()
                     } else {
                         val delay = translationRetry.onLyrics(state.currentId, state.hasLyrics,
-                            state.translationComplete, state.translationSelected)
+                            subtitleSatisfied, state.translationSelected)
                         if (delay != null) {
                             val runnable = object : Runnable {
                                 override fun run() {
                                     if (!scope.isActive) return
+                                    val satisfiedNow = state.translationComplete ||
+                                        (state.pronunciationSelected && state.subtitleComplete)
                                     if (translationRetry.onRetryFired(state.currentId, state.hasLyrics,
-                                            state.translationComplete, state.translationSelected)) {
+                                            satisfiedNow, state.translationSelected)) {
                                         MediaRuntime.log("lyricon: translation retry " +
                                             "${translationRetry.attemptsUsed}/${LyriconTranslationRetry.MAX_ATTEMPTS} " +
                                             "song=${state.currentId}")
@@ -160,6 +168,14 @@ internal class LyriconIntegration(
             fun capture(pointer: Any?, source: LyriconLyricSource) {
                 if (pointer == null) return
                 runCatching {
+                    // Installed/UI snapshots may not have translation language
+                    // selected yet (partial translation, e.g. 37/100 lines);
+                    // select it before parsing like the request model does.
+                    runCatching {
+                        val language = systemLanguage.invoke(requestModel) as String
+                        val native = unwrap.invoke(pointer)
+                        if (native != null) selectTranslation.invoke(native, language)
+                    }
                     val song = parser.parse(pointer) ?: return@runCatching
                     main.post {
                         if (!scope.isActive) return@post
@@ -202,9 +218,20 @@ internal class LyriconIntegration(
             // container, which does not re-run the install hook above. It
             // broadcasts (same process/package) so we can re-capture the
             // installed pointer and restart the bounded translation retry.
+            var lastTcrrryNoticeKey: String? = null
+            var lastTcrrryNoticeMs = 0L
             val tcrrryPublished = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
                     val id = intent?.getLongExtra("song_id", -1L)?.takeIf { it > 0 }?.toString() ?: return
+                    val translationsJson = intent.getStringExtra("translations")
+                    // Tcrrry can broadcast the same notice twice in a burst;
+                    // identical payloads inside the 350ms delay window are
+                    // duplicates (a later enriched payload differs and passes).
+                    val noticeKey = id + "|" + (translationsJson?.hashCode() ?: 0)
+                    val nowMs = SystemClock.uptimeMillis()
+                    if (noticeKey == lastTcrrryNoticeKey && nowMs - lastTcrrryNoticeMs < 350L) return
+                    lastTcrrryNoticeKey = noticeKey
+                    lastTcrrryNoticeMs = nowMs
                     main.postDelayed({
                         if (!scope.isActive || id != state.currentId || state.translationComplete) return@postDelayed
                         MediaRuntime.log("lyricon: tcrrry lyrics published notice song=$id, re-capturing installed")
@@ -213,6 +240,12 @@ internal class LyriconIntegration(
                         val owner = installOwner.get()?.get()
                         val ptr = owner?.let { runCatching { installedPointer.get(it) }.getOrNull() }
                         if (ptr != null) capture(ptr, LyriconLyricSource.INSTALLED)
+                        if (!translationsJson.isNullOrBlank()) runCatching {
+                            val json = org.json.JSONObject(translationsJson)
+                            val map = mutableMapOf<Int, String>()
+                            json.keys().forEach { key -> key.toIntOrNull()?.let { map[it] = json.optString(key) } }
+                            main.postDelayed({ if (scope.isActive) state.mergeTranslations(id, map) }, 600L)
+                        }
                         maybeScheduleRetry()
                     }, 350L)
                 }
