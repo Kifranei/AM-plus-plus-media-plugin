@@ -95,24 +95,8 @@ internal class LyriconIntegration(
             val pronunciationSelected = model.getMethod("getPronunciationSelectedLiveResult")
             val observerType = loader.loadClass(names.getString("observerClass"))
             val requestModel = constructor.newInstance(application)
-            val onClearedMethod = generateSequence(model as Class<*>?) { it.superclass }.firstNotNullOfOrNull { cls ->
-                runCatching { cls.getDeclaredMethod("onCleared").apply { isAccessible = true } }.getOrNull()
-            }
-            fun clearViewModelOnMain(target: Any) {
-                val clearTask = {
-                    runCatching { onClearedMethod?.invoke(target) }
-                        .onFailure { MediaRuntime.log("lyricon temp viewModel onCleared failed", it) }
-                }
-                if (Looper.myLooper() == Looper.getMainLooper()) clearTask()
-                else main.post { clearTask() }
-            }
-            val requestModels = LyriconRequestModelTracker(
-                primaryModel = requestModel,
-                maxRetainedTransient = 3,
-                clearModel = ::clearViewModelOnMain,
-            )
-            scope.onClose { requestModels.clearAll() }
             val tcrrryNoticeGate = TcrrryNoticeGate()
+            var discoverStandalone: (() -> Unit)? = null
             var requestedId: String? = null
             // Lyrics that land without translation (e.g. src=req translated=0 and no
             // later inst update) are re-requested every 5s, at most 3 times, while
@@ -143,29 +127,15 @@ internal class LyriconIntegration(
                 }
                 if (!force && (state.hasLyrics || requestedId == id)) return
                 requestedId = id
-                var freshModel = false
-                // force 重拉时创建临时 ViewModel，绕过宿主单实例对同一 PlaybackItem 的去重缓存。
-                val targetModel = if (force) {
-                    runCatching {
-                        constructor.newInstance(application).also {
-                            requestModels.registerTransient(it)
-                            freshModel = true
-                        }
-                    }.getOrElse { error ->
-                        MediaRuntime.log("lyricon temp viewModel creation failed; reusing primary", error)
-                        requestModel
-                    }
-                } else {
-                    requestModel
-                }
+                // 复用挂载了观察者的单一持久 requestModel，避免打断外挂歌词插件的单槽位桥接。
                 runCatching {
-                    loadLyrics.invoke(targetModel, current.item)
+                    loadLyrics.invoke(requestModel, current.item)
                     if (force || trigger == "metadata" || trigger == "current_song") {
-                        MediaRuntime.log("lyricon: request dispatched trigger=$trigger song=$id freshModel=$freshModel")
+                        MediaRuntime.log("lyricon: request dispatched trigger=$trigger song=$id")
                     }
                 }.onFailure {
                     requestedId = null
-                    MediaRuntime.log("lyricon lyric request failed trigger=$trigger song=$id freshModel=$freshModel", it)
+                    MediaRuntime.log("lyricon lyric request failed trigger=$trigger song=$id", it)
                     main.post { if (scope.isActive) maybeScheduleRetry() }
                 }
             }
@@ -189,6 +159,7 @@ internal class LyriconIntegration(
                                         MediaRuntime.log("lyricon: translation retry " +
                                             "${translationRetry.attemptsUsed}/${LyriconTranslationRetry.MAX_ATTEMPTS} " +
                                             "song=${state.currentId}")
+                                        discoverStandalone?.invoke()
                                         request(force = true, trigger = trigger)
                                         // Keep the 5s cadence even if this retry produces
                                         // no new snapshot; a translated capture cancels it.
@@ -219,21 +190,6 @@ internal class LyriconIntegration(
                         val id = (getId.invoke(playbackItem) as? String)?.toLongOrNull() ?: return@runCatching
                         currentSong.publish(playbackItem, id)
                     }.onFailure { MediaRuntime.log("lyricon current song snapshot failed", it) }
-                }
-            })
-            // 宿主 loadLyrics 回调顺带补录 currentSong，防止 metadata 发布滞后导致重试空转。
-            hook(loadLyrics, object : PluginMethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    if (param.throwable != null) return
-                    if (requestModels.isRequestModel(param.thisObject)) return
-                    val playbackItem = param.args.firstOrNull() ?: return
-                    if (!item.isInstance(playbackItem)) return
-                    runCatching {
-                        val id = (getId.invoke(playbackItem) as? String)?.toLongOrNull() ?: return@runCatching
-                        if (currentSong.current()?.details?.appleMusicId != id) {
-                            currentSong.publish(playbackItem, id)
-                        }
-                    }.onFailure { MediaRuntime.log("lyricon loadLyrics current song backfill failed", it) }
                 }
             })
             val parser = LyriconNativeSongParser { Html.fromHtml(it, Html.FROM_HTML_MODE_LEGACY).toString() }
@@ -310,7 +266,7 @@ internal class LyriconIntegration(
             hook(buildLyrics, object : PluginMethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (param.throwable == null) {
-                        val fromRequestModel = requestModels.isRequestModel(param.thisObject)
+                        val fromRequestModel = param.thisObject === requestModel
                         val source = if (fromRequestModel) LyriconLyricSource.REQUEST_MODEL else LyriconLyricSource.UI_BUILD
                         capture(param.args.getOrNull(0), source, fromRequestModel = fromRequestModel)
                     }
@@ -333,6 +289,182 @@ internal class LyriconIntegration(
             } else {
                 MediaRuntime.log("lyricon installed bridge unavailable; keeping native lyrics")
             }
+            // AM++ 1.7.6+ 独立播放器通过 LyricHost / 外挂同级 NativeLyricsView 渲染 LyricSong，
+            // 当外挂仅推送 Standalone LyricKt 而未替换原生桥接时，在此以 fail-open 观察者捕获。
+            runCatching {
+                val loaders = listOf(
+                    loader,
+                    dev.amenhancer.plugin.api.PluginContext::class.java.classLoader,
+                    javaClass.classLoader,
+                    Thread.currentThread().contextClassLoader,
+                ).filterNotNull().distinct()
+                fun findOptionalClass(name: String): Class<*>? = loaders.firstNotNullOfOrNull { cl ->
+                    runCatching { Class.forName(name, false, cl) }.getOrNull()
+                }
+                val lyricHostClass = findOptionalClass("dev.amenhancer.player.LyricHost")
+                val hostNativeViewClass = findOptionalClass("io.github.zennmn.lyrickt.NativeLyricsView")
+                if (lyricHostClass != null) {
+                    val standaloneMapper = LyriconStandaloneSongMapper()
+                    val observedPluginClasses = java.util.concurrent.ConcurrentHashMap.newKeySet<Class<*>>()
+                    val observedPluginMethods = java.util.concurrent.ConcurrentHashMap.newKeySet<java.lang.reflect.Method>()
+                    val lastHostView = java.util.concurrent.atomic.AtomicReference<java.lang.ref.WeakReference<android.view.View>?>(null)
+                    val targetMethodNames = setOf("setPreparedSong", "replacePreparedSong", "setSong", "replaceSong")
+                    val missingFieldSentinel = Any()
+                    val docFieldBox = java.util.concurrent.ConcurrentHashMap<Class<*>, Any>()
+
+                    fun captureStandalone(
+                        preparedOrSong: Any?,
+                        source: LyriconLyricSource,
+                        playbackId: Any? = null,
+                        origin: String,
+                    ) {
+                        if (preparedOrSong == null) return
+                        val task = {
+                            if (scope.isActive) {
+                                runCatching {
+                                    val songId = extractSongIdFromPlaybackId(playbackId)
+                                        ?: state.currentId
+                                        ?: currentSong.current()?.details?.appleMusicId?.toString()
+                                        ?: return@runCatching
+                                    if (state.currentId != null && songId != state.currentId) return@runCatching
+                                    val parsed = standaloneMapper.parseWithMeta(songId, preparedOrSong) ?: return@runCatching
+                                    val targetLang = runCatching { systemLanguage.invoke(requestModel) as? String }.getOrNull()
+                                    val hasTrans = parsed.song.lyrics.orEmpty().any { !it.translation.isNullOrBlank() }
+                                    state.lyrics(
+                                        song = parsed.song,
+                                        source = source,
+                                        agentSummary = parsed.agentSummary,
+                                        translationTargetLanguage = targetLang,
+                                        translationLanguage = if (hasTrans) origin else null,
+                                    )
+                                    if (parsed.song.id == state.currentId) maybeScheduleRetry()
+                                }.onFailure { MediaRuntime.log("lyricon standalone lyric snapshot failed", it) }
+                            }
+                        }
+                        if (Looper.myLooper() == Looper.getMainLooper()) task() else main.post { task() }
+                    }
+
+                    val pluginViewObserver = object : PluginMethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            if (param.throwable != null) return
+                            val firstArg = param.args.getOrNull(0) ?: return
+                            captureStandalone(firstArg, LyriconLyricSource.INSTALLED, origin = "standalone_plugin")
+                        }
+                    }
+
+                    fun readDocumentField(target: Any): Any? {
+                        val cached = docFieldBox.getOrPut(target.javaClass) {
+                            val field = generateSequence(target.javaClass as Class<*>?) { it.superclass }
+                                .firstNotNullOfOrNull { cls ->
+                                    runCatching { cls.getDeclaredField("document").apply { isAccessible = true } }.getOrNull()
+                                }
+                            field ?: missingFieldSentinel
+                        }
+                        if (cached === missingFieldSentinel) return null
+                        return runCatching { (cached as java.lang.reflect.Field).get(target) }.getOrNull()
+                    }
+
+                    fun discoverAndObservePluginViews(hostView: android.view.View?): Boolean {
+                        if (hostView == null || Looper.myLooper() != Looper.getMainLooper()) return false
+                        val parent = hostView.parent as? android.view.ViewGroup ?: return false
+                        var pluginOwnsDisplay = false
+                        for (index in 0 until parent.childCount) {
+                            val child = parent.getChildAt(index) ?: continue
+                            if (child === hostView) continue
+                            if (hostNativeViewClass?.isInstance(child) == true) continue
+                            val hierarchy = generateSequence(child.javaClass as Class<*>?) { it.superclass }.toList()
+                            val matchedMethods = ArrayList<java.lang.reflect.Method>()
+                            var declaringClass: Class<*>? = null
+                            var hasPreparedSignature = false
+                            for (cls in hierarchy) {
+                                val methods = runCatching { cls.declaredMethods }.getOrNull() ?: continue
+                                for (method in methods) {
+                                    if (method.name in targetMethodNames &&
+                                        method.parameterCount >= 1 &&
+                                        !java.lang.reflect.Modifier.isStatic(method.modifiers) &&
+                                        !method.isSynthetic
+                                    ) {
+                                        if (method.name == "setPreparedSong" || method.name == "replacePreparedSong") {
+                                            hasPreparedSignature = true
+                                            if (declaringClass == null) declaringClass = method.declaringClass
+                                        }
+                                        matchedMethods += method
+                                    }
+                                }
+                            }
+                            if (!hasPreparedSignature || declaringClass == null) continue
+                            if (observedPluginClasses.add(child.javaClass)) {
+                                var attachedAny = false
+                                for (method in matchedMethods) {
+                                    if (observedPluginMethods.add(method)) {
+                                        runCatching {
+                                            MediaRuntime.observeMethod(method, pluginViewObserver, scope)
+                                            attachedAny = true
+                                        }.onFailure {
+                                            observedPluginMethods.remove(method)
+                                        }
+                                    }
+                                }
+                                if (attachedAny) {
+                                    MediaRuntime.log("lyricon: standalone plugin view observer attached class=${declaringClass.name}")
+                                }
+                            }
+                            val doc = readDocumentField(child)
+                            if (doc != null && child.visibility == android.view.View.VISIBLE) {
+                                captureStandalone(doc, LyriconLyricSource.INSTALLED, origin = "standalone_plugin")
+                                pluginOwnsDisplay = true
+                            }
+                        }
+                        return pluginOwnsDisplay
+                    }
+
+                    val installMethods = lyricHostClass.declaredMethods.filter { method ->
+                        method.name == "install" &&
+                            method.parameterCount >= 4 &&
+                            method.parameterTypes[0].name.endsWith("PreparedSong")
+                    }
+                    var attachedHost = false
+                    for (method in installMethods) {
+                        MediaRuntime.observeMethod(method, object : PluginMethodHook() {
+                            override fun afterHookedMethod(param: MethodHookParam) {
+                                if (param.throwable != null) return
+                                val hostView = param.thisObject as? android.view.View
+                                if (hostView != null) lastHostView.set(java.lang.ref.WeakReference(hostView))
+                                val active = param.args.getOrNull(3) as? Boolean
+                                if (active == false) return
+                                val pluginOwnsDisplay = discoverAndObservePluginViews(hostView)
+                                main.post { if (scope.isActive) discoverAndObservePluginViews(hostView) }
+                                if (!pluginOwnsDisplay) {
+                                    captureStandalone(
+                                        preparedOrSong = param.args.getOrNull(0),
+                                        source = LyriconLyricSource.UI_BUILD,
+                                        playbackId = param.args.getOrNull(1),
+                                        origin = "standalone_host",
+                                    )
+                                }
+                            }
+                        }, scope)
+                        attachedHost = true
+                    }
+                    lyricHostClass.declaredMethods
+                        .filter { it.name == "updateInput" }
+                        .forEach { method ->
+                            MediaRuntime.observeMethod(method, object : PluginMethodHook() {
+                                override fun afterHookedMethod(param: MethodHookParam) {
+                                    if (param.throwable == null) {
+                                        discoverAndObservePluginViews(param.thisObject as? android.view.View)
+                                    }
+                                }
+                            }, scope)
+                        }
+                    if (attachedHost) {
+                        discoverStandalone = {
+                            runCatching { discoverAndObservePluginViews(lastHostView.get()?.get()) }
+                        }
+                        MediaRuntime.log("lyricon: standalone LyricHost bridge attached")
+                    }
+                }
+            }.onFailure { MediaRuntime.log("lyricon standalone bridge unavailable; keeping native lyrics", it) }
             // Tcrrry publishes late replacement lyrics through the host result
             // container, which does not re-run the install hook above. It
             // broadcasts (same process/package) so we can re-capture the
@@ -363,7 +495,7 @@ internal class LyriconIntegration(
                             translationRetry.resetAttempts(id)
                             capture(ptr, LyriconLyricSource.INSTALLED)
                         } else {
-                            // AM++ 1.7.6 独立播放器下无 installOwner，按防抖与上限主动走临时 ViewModel 重拉。
+                            // AM++ 1.7.6 独立播放器下无 installOwner，按防抖与上限复用 requestModel 重拉。
                             when (val gate = tcrrryNoticeGate.tryAcquire(id, SystemClock.uptimeMillis())) {
                                 TcrrryNoticeGate.Result.ALLOWED -> {
                                     cancelRetry()
@@ -551,54 +683,6 @@ internal fun fallbackTranslationCandidates(systemLanguage: String): List<String>
         lower.startsWith("zh-hant") || lower == "zh-tw" || lower == "zh-hk" || lower == "zh-mo" ->
             listOf("zh-Hant", "zh-TW", "zh-HK", "zh-MO", "zh-Hant-TW", "zh-Hant-HK")
         else -> listOfNotNull(lower.substringBefore('-').takeIf { it.isNotEmpty() })
-    }
-}
-
-/** 追踪主/临时 PlayerLyricsViewModel 身份；仅强保留最近若干实例并在淘汰/关闭时清理，避免内存泄漏或误判迟到回调。 */
-internal class LyriconRequestModelTracker(
-    private val primaryModel: Any,
-    private val maxRetainedTransient: Int = 3,
-    private val clearModel: (Any) -> Unit,
-) {
-    private val lock = Any()
-    private val recentTransient = ArrayDeque<Any>()
-    private val weakKnown = ArrayList<java.lang.ref.WeakReference<Any>>()
-
-    fun registerTransient(model: Any) {
-        val evicted = synchronized(lock) {
-            if (model === primaryModel) return
-            recentTransient.removeAll { it === model }
-            recentTransient.addLast(model)
-            pruneDeadLocked()
-            if (weakKnown.none { it.get() === model }) {
-                weakKnown.add(java.lang.ref.WeakReference(model))
-            }
-            if (recentTransient.size > maxRetainedTransient) recentTransient.removeFirst() else null
-        }
-        evicted?.let(clearModel)
-    }
-
-    fun isRequestModel(candidate: Any?): Boolean {
-        if (candidate == null) return false
-        if (candidate === primaryModel) return true
-        return synchronized(lock) {
-            pruneDeadLocked()
-            weakKnown.any { it.get() === candidate }
-        }
-    }
-
-    fun clearAll() {
-        val toClear = synchronized(lock) {
-            val list = recentTransient.toList()
-            recentTransient.clear()
-            weakKnown.clear()
-            list
-        }
-        toClear.forEach(clearModel)
-    }
-
-    private fun pruneDeadLocked() {
-        weakKnown.removeAll { it.get() == null }
     }
 }
 
