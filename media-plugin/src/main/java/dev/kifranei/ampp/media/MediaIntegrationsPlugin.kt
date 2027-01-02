@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** SDK v1 entry; registration, resources and configuration belong to this ZIP. */
 /** Shown in diagnostics; kept in sync with media-plugin/plugin.json by PluginProfileSelectionTest. */
-internal const val PLUGIN_BUILD = "1.4.11/33"
+internal const val PLUGIN_BUILD = "1.4.12/34"
 
 /** AM++ 1.7.6+ 独立播放器标记类，命中任一即停用原生播放页相关 Hook。 */
 internal val STANDALONE_HOST_CLASSES = listOf(
