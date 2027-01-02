@@ -506,4 +506,167 @@ class LyriconSongStateTest {
         assertEquals(listOf(false), output.last()?.lyrics?.map { it.isAlignedRight })
         assertEquals("v1(person):1", state.currentAgentSummary)
     }
+
+    @Test fun `ui build without translation cannot overwrite cached request model translation after race window`() {
+        var now = 1_000L
+        val output = mutableListOf<Song?>()
+        val decisions = mutableListOf<String>()
+        val state = LyriconSongState({ now }, output::add, decisions::add)
+        state.auxiliary(LyriconAuxiliarySelection(translation = true, pronunciation = true))
+        state.metadata(Song(id = "6786550325"))
+
+        // 模拟 19:02:57 已缓存 src=req 完整翻译。
+        state.lyrics(
+            song = Song(
+                id = "6786550325",
+                lyrics = listOf(RichLyricLine(text = "line one", translation = "第一行", roma = "l1")),
+            ),
+            source = LyriconLyricSource.REQUEST_MODEL,
+            translationTargetLanguage = "zh-CN",
+            translationLanguage = "zh-Hans",
+        )
+        assertTrue(state.currentHasTranslation)
+        assertEquals("zh-Hans", state.currentTranslationLanguage)
+
+        // 91s 后（远超竞态窗口），同一首歌同目标语言收到文本略有差异且 translated=0 的 src=ui，不得覆写。
+        now += 91_000L
+        state.lyrics(
+            song = Song(
+                id = "6786550325",
+                lyrics = listOf(RichLyricLine(text = "line one (alt)", translation = null, roma = "l1")),
+            ),
+            source = LyriconLyricSource.UI_BUILD,
+            translationTargetLanguage = "zh_CN",
+            translationLanguage = null,
+        )
+        assertEquals(LyriconLyricSource.REQUEST_MODEL, state.currentSource)
+        assertEquals("第一行", output.last()?.lyrics?.single()?.translation)
+        assertTrue(decisions.any { it.contains("drop song=6786550325") && it.contains("ui_downgrade_over_req") })
+
+        // 同曲同目标语言下，无翻译的 src=req 也不得降级覆写已有带翻译的 src=req。
+        now += 10_000L
+        state.lyrics(
+            song = Song(
+                id = "6786550325",
+                lyrics = listOf(RichLyricLine(text = "line one (alt2)", translation = null, roma = "l1")),
+            ),
+            source = LyriconLyricSource.REQUEST_MODEL,
+            translationTargetLanguage = "zh-CN",
+        )
+        assertEquals("第一行", output.last()?.lyrics?.single()?.translation)
+        assertTrue(decisions.any { it.contains("req_downgrade_translation") })
+    }
+
+    @Test fun `target language switch allows same-song refresh even without translation`() {
+        var now = 1_000L
+        val output = mutableListOf<Song?>()
+        val state = LyriconSongState({ now }, output::add)
+        state.auxiliary(LyriconAuxiliarySelection(translation = true))
+        state.metadata(Song(id = "1542953977"))
+
+        state.lyrics(
+            song = Song(
+                id = "1542953977",
+                lyrics = listOf(RichLyricLine(text = "初めての", translation = "第一次")),
+            ),
+            source = LyriconLyricSource.REQUEST_MODEL,
+            translationTargetLanguage = "zh-CN",
+            translationLanguage = "zh-Hans",
+        )
+        assertEquals("第一次", output.last()?.lyrics?.single()?.translation)
+
+        // 切换目标翻译语言（zh-CN -> en-US）时允许正常刷新，不被防降级规则误拦截。
+        now += 10_000L
+        state.lyrics(
+            song = Song(
+                id = "1542953977",
+                lyrics = listOf(RichLyricLine(text = "初めての", translation = "First time")),
+            ),
+            source = LyriconLyricSource.UI_BUILD,
+            translationTargetLanguage = "en-US",
+            translationLanguage = "en",
+        )
+        assertEquals(LyriconLyricSource.UI_BUILD, state.currentSource)
+        assertEquals("First time", output.last()?.lyrics?.single()?.translation)
+        assertEquals("en", state.currentTranslationLanguage)
+
+        // 同曲目标语言切至 fr-FR 且暂时无译文时同样允许刷新。
+        now += 10_000L
+        state.lyrics(
+            song = Song(
+                id = "1542953977",
+                lyrics = listOf(RichLyricLine(text = "初めての", translation = null)),
+            ),
+            source = LyriconLyricSource.REQUEST_MODEL,
+            translationTargetLanguage = "fr-FR",
+            translationLanguage = null,
+        )
+        assertNull(output.last()?.lyrics?.single()?.translation)
+        assertNull(state.currentTranslationLanguage)
+    }
+
+    @Test fun `switching back logs cache hit and whitespace normalization allows late request upgrade`() {
+        var now = 1_000L
+        val output = mutableListOf<Song?>()
+        val decisions = mutableListOf<String>()
+        val state = LyriconSongState({ now }, output::add, decisions::add)
+        state.auxiliary(LyriconAuxiliarySelection(translation = true, pronunciation = true))
+
+        // 先缓存 6786550325 的带翻译 src=req，切去其它歌后再切回，应触发 cache_hit 日志并立即推送翻译。
+        state.metadata(Song(id = "6786550325"))
+        state.lyrics(
+            song = Song(
+                id = "6786550325",
+                lyrics = listOf(RichLyricLine(text = "hello", translation = "你好")),
+            ),
+            source = LyriconLyricSource.REQUEST_MODEL,
+            translationTargetLanguage = "zh-CN",
+            translationLanguage = "zh-Hans",
+        )
+        state.metadata(Song(id = "999"))
+        state.metadata(Song(id = "6786550325"))
+        assertEquals("你好", output.last()?.lyrics?.single()?.translation)
+        assertTrue(decisions.any { it.contains("cache_hit song=6786550325") && it.contains("translated=1/1") })
+
+        // 模拟 1542953977 先收到带多余空白的 src=ui（translated=0, roma=1），
+        // 超过重试窗口很久后才收到迟到的 src=req（空白规范化一致且带翻译），仍应升级并重推。
+        state.metadata(Song(id = "1542953977"))
+        state.lyrics(
+            song = Song(
+                id = "1542953977",
+                lyrics = listOf(
+                    RichLyricLine(
+                        text = "One  Last  Kiss ",
+                        roma = "One Last Kiss",
+                        words = listOf(LyricWord(text = "One Last Kiss")),
+                    ),
+                ),
+            ),
+            source = LyriconLyricSource.UI_BUILD,
+            translationTargetLanguage = "zh-CN",
+        )
+        assertFalse(state.currentHasTranslation)
+
+        now += 60_000L
+        state.lyrics(
+            song = Song(
+                id = "1542953977",
+                lyrics = listOf(
+                    RichLyricLine(
+                        text = "One Last Kiss",
+                        translation = "最后的吻",
+                        roma = "One Last Kiss",
+                        words = listOf(LyricWord(text = "One Last Kiss")),
+                    ),
+                ),
+            ),
+            source = LyriconLyricSource.REQUEST_MODEL,
+            translationTargetLanguage = "zh-CN",
+            translationLanguage = "zh-Hans",
+        )
+        assertTrue(state.currentHasTranslation)
+        assertEquals("最后的吻", output.last()?.lyrics?.single()?.translation)
+        assertEquals("One Last Kiss", output.last()?.lyrics?.single()?.roma)
+        assertEquals(LyriconLyricSource.REQUEST_MODEL, state.currentSource)
+    }
 }
