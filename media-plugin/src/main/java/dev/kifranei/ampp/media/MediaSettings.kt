@@ -35,6 +35,8 @@ internal data class MediaSettings(
     val autoTransitionAnimate: Boolean = true,
     /** Flyme / Meizu status-bar ticker lyrics (Halcyon TickerBridge). Default off. */
     val meizuTicker: Boolean = false,
+    /** Write current lyric into the media notification / session title (Halcyon 媒体通知歌词). Default off. */
+    val mediaNotificationLyrics: Boolean = false,
     /** SuperLyric API publisher when the module is installed. Default off. */
     val superLyric: Boolean = false,
     /** Lyric Getter API publisher when the module is installed. Default off. */
@@ -47,8 +49,6 @@ internal data class MediaSettings(
     /** Also upscale home-page artwork (>=500px); off = player only (>=850px). Default off. */
     val hdCoverHome: Boolean = false,
     val artistGpuFix: Boolean = false,
-    /** Downgrade AM++ Fantastic lyric missing-listener red error. Default off. */
-    val fantasticLogGuard: Boolean = false,
 ) {
     fun encode() = JSONObject().apply {
         put("lyricon", lyricon); put("ios_controls", iosControls)
@@ -62,11 +62,11 @@ internal data class MediaSettings(
         put("auto_transition_speed_match", autoTransitionSpeedMatch)
         put("auto_transition_animate", autoTransitionAnimate)
         put("meizu_ticker", meizuTicker)
+        put("media_notification_lyrics", mediaNotificationLyrics)
         put("super_lyric", superLyric)
         put("lyric_getter", lyricGetter)
         put("monet_mode", monetMode.storage)
         put("hd_cover", hdCover); put("hd_cover_home", hdCoverHome); put("artist_gpu_fix", artistGpuFix)
-        put("fantastic_log_guard", fantasticLogGuard); 
     }.toString()
     companion object {
         fun decode(text: String): MediaSettings {
@@ -91,13 +91,13 @@ internal data class MediaSettings(
                 json.opt("auto_transition_speed_match") as? Boolean ?: false,
                 json.opt("auto_transition_animate") as? Boolean ?: true,
                 json.opt("meizu_ticker") as? Boolean ?: false,
+                json.opt("media_notification_lyrics") as? Boolean ?: false,
                 json.opt("super_lyric") as? Boolean ?: false,
                 json.opt("lyric_getter") as? Boolean ?: false,
                 monetMode,
                 json.opt("hd_cover") as? Boolean ?: false,
                 json.opt("hd_cover_home") as? Boolean ?: false,
                 json.opt("artist_gpu_fix") as? Boolean ?: false,
-                json.opt("fantastic_log_guard") as? Boolean ?: false,
             )
         }
     }

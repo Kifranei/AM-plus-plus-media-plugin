@@ -11,10 +11,10 @@ class MediaSettingsStoreTest {
     @Test fun `new features default off like every other feature`() {
         val defaults = MediaSettings()
         assertFalse(defaults.hdCover); assertFalse(defaults.hdCoverHome)
-        assertFalse(defaults.artistGpuFix); assertFalse(defaults.fantasticLogGuard)
+        assertFalse(defaults.artistGpuFix)
         val decoded = MediaSettings.decode("{}")
         assertFalse(decoded.hdCover); assertFalse(decoded.hdCoverHome)
-        assertFalse(decoded.artistGpuFix); assertFalse(decoded.fantasticLogGuard)
+        assertFalse(decoded.artistGpuFix)
         // An explicit saved opt-in is preserved.
         assertTrue(MediaSettings.decode("{\"hd_cover\":true}").hdCover)
     }

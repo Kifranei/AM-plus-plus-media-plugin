@@ -101,6 +101,79 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
             if (ratio >= 1f) side to (side / ratio).toInt().coerceAtLeast(1)
             else (side * ratio).toInt().coerceAtLeast(1) to side
 
+        /** 保存卡片原始宽高与 ConstraintLayout 的 dimensionRatio，便于切回正方形或原生尺寸时完整还原。 */
+        internal data class SavedCardLayout(
+            val width: Int,
+            val height: Int,
+            val hasDimensionRatio: Boolean,
+            val dimensionRatio: String?,
+        )
+
+        internal fun readDimensionRatio(params: Any): Pair<Boolean, String?> =
+            runCatching {
+                val field = params.javaClass.getField("dimensionRatio").apply { isAccessible = true }
+                true to (field.get(params) as? String)
+            }.getOrElse { false to null }
+
+        /** 仅当字段存在且值实际变化时写入，返回是否发生修改。 */
+        internal fun writeDimensionRatio(params: Any, ratio: String?): Boolean =
+            runCatching {
+                val field = params.javaClass.getField("dimensionRatio").apply { isAccessible = true }
+                val current = field.get(params) as? String
+                if (current == ratio) false
+                else {
+                    field.set(params, ratio)
+                    true
+                }
+            }.getOrDefault(false)
+
+        internal fun captureCardLayout(width: Int, height: Int, params: Any): SavedCardLayout {
+            val (hasRatio, ratio) = readDimensionRatio(params)
+            return SavedCardLayout(width, height, hasRatio, ratio)
+        }
+
+        /** 恢复卡片原生尺寸及原 dimensionRatio；即使宽高已相同但约束比例仍被清空也会返回 true。 */
+        internal fun restoreNativeCardLayout(
+            params: Any,
+            original: SavedCardLayout,
+            currentWidth: Int,
+            currentHeight: Int,
+            setSize: (Int, Int) -> Unit,
+        ): Boolean {
+            var changed = false
+            if (currentWidth != original.width || currentHeight != original.height) {
+                setSize(original.width, original.height)
+                changed = true
+            }
+            if (original.hasDimensionRatio && writeDimensionRatio(params, original.dimensionRatio)) {
+                changed = true
+            }
+            return changed
+        }
+
+        /** 异形封面清空 dimensionRatio 以避免拉伸，正方形封面则同步恢复原始 dimensionRatio。 */
+        internal fun applyCardAspectLayout(
+            params: Any,
+            original: SavedCardLayout,
+            currentWidth: Int,
+            currentHeight: Int,
+            targetW: Int,
+            targetH: Int,
+            irregular: Boolean,
+            setSize: (Int, Int) -> Unit,
+        ): Boolean {
+            var changed = false
+            val targetRatio = if (irregular) null else original.dimensionRatio
+            if (original.hasDimensionRatio && writeDimensionRatio(params, targetRatio)) {
+                changed = true
+            }
+            if (currentWidth != targetW || currentHeight != targetH) {
+                setSize(targetW, targetH)
+                changed = true
+            }
+            return changed
+        }
+
 
         /** 沿包装链向内解包，直到 [next] 返回 null；带深度上限防止环引用。 */
         internal fun <T : Any> innermost(root: T, maxDepth: Int = MAX_UNWRAP_DEPTH, next: (T) -> T?): T {
@@ -174,7 +247,7 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
         val sizeAnimation = PluginProfiles.field("player-artwork-size-animation")
         val resizeMethod = runCatching { PluginProfiles.method("player-artwork-resize") }.getOrNull()
         val hostTargetField = runCatching { PluginProfiles.field("player-artwork-target-size") }.getOrNull()
-        val originals = WeakHashMap<View, Pair<Int, Int>>()
+        val originals = WeakHashMap<View, SavedCardLayout>()
         val owners = WeakHashMap<View, WeakReference<Any>>()
         val syncedSizes = WeakHashMap<View, Pair<Int, Int>>()
         val watches = WeakHashMap<View, ArtworkAspectWatch>()
@@ -196,9 +269,11 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
         fun nativeSize(view: View) {
             val original = originals[view] ?: return
             val params = view.layoutParams ?: return
-            if (params.width != original.first || params.height != original.second) {
-                params.width = original.first
-                params.height = original.second
+            if (restoreNativeCardLayout(params, original, params.width, params.height) { w, h ->
+                    params.width = w
+                    params.height = h
+                }
+            ) {
                 view.layoutParams = params
             }
             syncedSizes.remove(view)
@@ -296,20 +371,26 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
                 )
             }
             val (targetW, targetH) = fitRatioInSquare(side, ratio)
-            if (kotlin.math.abs(ratio - 1f) > IRREGULAR_RATIO_EPS) irregularTargets[card] = targetW to targetH
+            val irregular = kotlin.math.abs(ratio - 1f) > IRREGULAR_RATIO_EPS
+            if (irregular) irregularTargets[card] = targetW to targetH
             else irregularTargets.remove(card)
             val cardParams = card.layoutParams ?: return
-            if (cardParams.width != targetW || cardParams.height != targetH) {
-                originals.putIfAbsent(card, cardParams.width to cardParams.height)
-                // Hide the incoming cover for the single relayout frame. Otherwise the new
-                // normal square cover is painted inside the old irregular card first and
-                // looks cropped/stretched even though the final card is correct.
-                runCatching {
-                    cardParams.javaClass.getField("dimensionRatio").apply { isAccessible = true }
-                        .set(cardParams, null)
+            val originalLayout = originals.getOrPut(card) {
+                captureCardLayout(cardParams.width, cardParams.height, cardParams)
+            }
+            if (applyCardAspectLayout(
+                    params = cardParams,
+                    original = originalLayout,
+                    currentWidth = cardParams.width,
+                    currentHeight = cardParams.height,
+                    targetW = targetW,
+                    targetH = targetH,
+                    irregular = irregular,
+                ) { w, h ->
+                    cardParams.width = w
+                    cardParams.height = h
                 }
-                cardParams.width = targetW
-                cardParams.height = targetH
+            ) {
                 card.layoutParams = cardParams
                 syncedSizes.remove(card)
                 MediaRuntime.log("player_artwork: aspect ${width}x$height card=${targetW}x$targetH")
@@ -422,7 +503,7 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
                 nativeSize(card); return
             }
             val params = card.layoutParams ?: return
-            originals.putIfAbsent(card, params.width to params.height)
+            originals.putIfAbsent(card, captureCardLayout(params.width, params.height, params))
             if (decidePrepareLayout(params.width, params.height) == PrepareLayoutAction.EXPAND_TO_MATCH_PARENT) {
                 // Preserve G0.P's absolute play/pause scale. Match the native artwork slot,
                 // including its density, before shared elements are captured.
@@ -497,6 +578,7 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
     ) {
         private var aligning = false
         private var postedFix = false
+        private var detached = false
         private var lastSignature: String? = null
         private var corrections = 0
         private var lastLogAt = 0L
@@ -504,13 +586,18 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
         private val imageListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             // A child-only relayout is followed by the card's own layout in the same pass when it
             // came from requestLayout; a direct image.layout() by the host is caught on next loop.
-            if (!postedFix && frame() != null) {
+            if (!detached && !postedFix && frame() != null) {
                 postedFix = true
-                card.post { postedFix = false; align("image-layout") }
+                card.post {
+                    postedFix = false
+                    if (detached || !enabled()) return@post
+                    align("image-layout")
+                }
             }
         }
 
         fun attach() {
+            detached = false
             MediaRuntime.log("artwork_align: watching card ${card.width}x${card.height} target=${target()?.let { "${it.first}x${it.second}" }}")
             card.addOnLayoutChangeListener(cardListener)
             image.addOnLayoutChangeListener(imageListener)
@@ -518,12 +605,13 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
         }
 
         fun detach() {
+            detached = true
             card.removeOnLayoutChangeListener(cardListener)
             image.removeOnLayoutChangeListener(imageListener)
         }
 
         private fun frame(): IntArray? {
-            if (image.parent !== card) return null
+            if (detached || image.parent !== card) return null
             return alignedImageFrame(
                 card.width, card.height,
                 card.paddingLeft, card.paddingTop, card.paddingRight, card.paddingBottom,
@@ -533,7 +621,7 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
         }
 
         fun align(reason: String) {
-            if (aligning || !enabled()) return
+            if (detached || aligning || !enabled()) return
             val fix = frame() ?: return
             aligning = true
             try {
@@ -558,6 +646,7 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
                 if (params != null && (params.width != ViewGroup.LayoutParams.MATCH_PARENT ||
                         params.height != ViewGroup.LayoutParams.MATCH_PARENT)) {
                     card.post {
+                        if (detached || !enabled()) return@post
                         val p = image.layoutParams ?: return@post
                         if (p.width != ViewGroup.LayoutParams.MATCH_PARENT || p.height != ViewGroup.LayoutParams.MATCH_PARENT) {
                             p.width = ViewGroup.LayoutParams.MATCH_PARENT

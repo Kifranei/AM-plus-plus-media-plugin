@@ -273,7 +273,7 @@ final class HdCoverIntegration implements AutoCloseable {
         } else {
             installCoverRepairObserver();
         }
-        installStandaloneArtworkDiag(loader);
+        if (standaloneHost) installStandaloneArtworkDiag(loader);
         if (hooked > 0) scope.activate(); else scope.close();
         log("HD cover: installed (artwork resolution diagnostics; video-layer guard retained)");
         log("HD cover: active with " + hooked + " hook(s), 1440px, playerHd=" + playerHd + " homeHd=" + homeHd);
@@ -336,6 +336,7 @@ final class HdCoverIntegration implements AutoCloseable {
                             Object arg = call.getArguments()[0];
                             if (arg instanceof MediaMetadata) {
                                 MediaMetadata md = (MediaMetadata) arg;
+                                if ("1".equals(md.getString(MediaNotificationLyricBridge.MARKER_KEY))) return;
                                 String art = md.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI);
                                 if (art == null) art = md.getString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI);
                                 if (art == null) art = md.getString(MediaMetadata.METADATA_KEY_ART_URI);
@@ -355,9 +356,11 @@ final class HdCoverIntegration implements AutoCloseable {
                                     diagRefill = null;
                                     diagStandaloneBitmap = null;
                                     scheduleArtworkDiagSummary(id);
-                                    scheduleCoverRepair(1700, true);
-                                    postDelayed(
-                                            () -> scheduleCoverRepair(0, true), 3400);
+                                    if (!standaloneHost) {
+                                        scheduleCoverRepair(1700, true);
+                                        postDelayed(
+                                                () -> scheduleCoverRepair(0, true), 3400);
+                                    }
                                 }
                             }
                         }
@@ -1065,10 +1068,10 @@ final class HdCoverIntegration implements AutoCloseable {
             // and the host loads it, instead of a square center-crop.
             boolean squareConfirmed = !irregularSlot && !irregularBitmap && !needsRepair(d);
             String url = hdArtworkUrl(currentIconUri, squareConfirmed);
-            if (url == null && squareConfirmed) {
-                // No usable size segment: ask the host builder for an
-                // exact bounded-box shape instead of giving up.
-                url = buildShapeUrl(currentIconUri, "BOUNDED_BOX", MAX_SIZE, MAX_SIZE);
+            if (squareConfirmed && (url == null || url.equals(currentIconUri))) {
+                // 无可改写尺寸段时，先尝试向宿主 builder 请求 BOUNDED_BOX 高清地址，失败则保留原 URL。
+                String built = buildShapeUrl(currentIconUri, "BOUNDED_BOX", MAX_SIZE, MAX_SIZE);
+                if (built != null) url = built;
             }
             if (url == null) {
                 log("repair skipped: no usable current artwork uri, retry in 1.5s");
@@ -1236,7 +1239,7 @@ final class HdCoverIntegration implements AutoCloseable {
     static String urlSizeSegment(String url) {
         if (url == null) return "none";
         java.util.regex.Matcher m = java.util.regex.Pattern
-                .compile("/(\\d+x\\d+[a-z]{0,3})(?:\\.|/|\\?|$)").matcher(url);
+                .compile("/(\\d+x\\d+[a-z]{0,3}(?:-[0-9]+)?)(?:\\.|/|\\?|$)").matcher(url);
         String found = null;
         while (m.find()) found = m.group(1);
         if (found != null) return found;

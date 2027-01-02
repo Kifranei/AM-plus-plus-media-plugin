@@ -13,7 +13,47 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** SDK v1 entry; registration, resources and configuration belong to this ZIP. */
 /** Shown in diagnostics; kept in sync with media-plugin/plugin.json by PluginProfileSelectionTest. */
-internal const val PLUGIN_BUILD = "1.4.9.2/33"
+internal const val PLUGIN_BUILD = "1.4.10/32"
+
+/** AM++ 1.7.6+ 独立播放器标记类，命中任一即停用原生播放页相关 Hook。 */
+internal val STANDALONE_HOST_CLASSES = listOf(
+    "dev.amenhancer.player.StandalonePlayerRoot",
+    "dev.amenhancer.player.StandalonePlayerRootKt",
+    "dev.amenhancer.module.hook.StandalonePlayerSession",
+)
+
+/** 在多个 ClassLoader 中无初始化探测是否存在 AM++ 1.7.6+ 独立播放器类。 */
+internal fun detectStandaloneHost(loaders: Iterable<ClassLoader?>): Boolean {
+    val distinctLoaders = loaders.filterNotNull().distinct()
+    return STANDALONE_HOST_CLASSES.any { name ->
+        distinctLoaders.any { loader -> runCatching { Class.forName(name, false, loader) }.isSuccess }
+    }
+}
+
+/** 返回与当前宿主模式对齐的设置页功能白名单键。 */
+internal fun settingsFeatureKeys(standaloneHost: Boolean): List<String> =
+    if (standaloneHost) {
+        listOf(
+            "lyricon",
+            "systemLyricDelivery",
+            "monet",
+            "sharing",
+            "contentDownloads",
+            "hdCover",
+            "artistGpuFix",
+        )
+    } else {
+        listOf(
+            "lyricon",
+            "systemLyricDelivery",
+            "iosControls",
+            "sharing",
+            "contentDownloads",
+            "monet",
+            "hdCover",
+            "artistGpuFix",
+        )
+    }
 
 class MediaIntegrationsPlugin : AmppPlugin() {
     private lateinit var runtime: PluginContext
@@ -25,18 +65,15 @@ class MediaIntegrationsPlugin : AmppPlugin() {
     private val status = ArrayList<String>()
     private var standaloneHost = false
 
-    /** AM++ 1.7.6+ replaces the expanded player with its own Compose player. Native player-view hooks are not applicable there. */
-    private fun detectStandaloneHost(hostLoader: ClassLoader): Boolean {
-        val classes = listOf(
-            "dev.amenhancer.player.StandalonePlayerRoot",
-            "dev.amenhancer.player.StandalonePlayerRootKt",
-            "dev.amenhancer.module.hook.StandalonePlayerSession",
+    private fun isStandaloneHost(hostLoader: ClassLoader): Boolean =
+        detectStandaloneHost(
+            listOf(
+                hostLoader,
+                PluginContext::class.java.classLoader,
+                javaClass.classLoader,
+                Thread.currentThread().contextClassLoader,
+            ),
         )
-        val loaders = listOf(hostLoader, PluginContext::class.java.classLoader, javaClass.classLoader).filterNotNull().distinct()
-        return classes.any { name ->
-            loaders.any { loader -> runCatching { Class.forName(name, false, loader) }.isSuccess }
-        }
-    }
 
     override fun onLoad(context: PluginContext) {
         runtime = context
@@ -53,11 +90,12 @@ class MediaIntegrationsPlugin : AmppPlugin() {
         MediaDiag.start(runCatching { context.dataDirectory }.getOrNull(), hostBuild, PluginProfiles.selectedAsset ?: "?", PLUGIN_BUILD)
         store = MediaSettingsStore(context.dataDirectory)
         configured = store.read()
+        standaloneHost = isStandaloneHost(context.hostClassLoader)
         context.onClose { writer.shutdown() }
         // Resolve contracts before any capability registers; all host knowledge stays in this ZIP.
-        // A profile without these contracts only loses Lyricon (its install reports Unsupported); never the whole plugin.
+        // A profile without these contracts only loses Lyricon/system lyrics (fail-open); never the whole plugin.
         val needsLyricContracts = configured.lyricon || configured.meizuTicker ||
-            configured.superLyric || configured.lyricGetter
+            configured.mediaNotificationLyrics || configured.superLyric || configured.lyricGetter
         if (needsLyricContracts) runCatching {
             listOf("lyrics-install-method", "player-metadata-publish-method", "metadata-to-playback-item-method")
                 .forEach(PluginProfiles::method)
@@ -68,16 +106,17 @@ class MediaIntegrationsPlugin : AmppPlugin() {
         check(Looper.myLooper() == Looper.getMainLooper())
         FileLogger.log("STARTUP", "onStart begin")
         val app = runtime.application
-        runCatching {
-            val diag = ArtworkAspectDiag.install(runtime)
-            runtime.onClose { runCatching { diag.close() } }
-        }
         val loader = runtime.hostClassLoader
         val build = TargetBuild(runtime.hostPackageName, runtime.hostVersionName, runtime.hostVersionCode)
-        standaloneHost = detectStandaloneHost(loader)
+        standaloneHost = isStandaloneHost(loader)
         FileLogger.log("HOST_COMPAT", "standalonePlayer=$standaloneHost host=${runtime.hostVersionName}/${runtime.hostVersionCode}")
         if (standaloneHost) {
-            status += "AM++ 1.7.6 独立播放器: 播放器内旧增强已停用，保留内容下载与分享"
+            status += "AM++ 1.7.6 独立播放器: 原生播放页增强与自动过渡已隔离，保留词幕、系统歌词投递、莫奈取色（非播放页）、高清封面（URL 放大）、歌手页滑动优化、内容下载与系统分享"
+        } else {
+            runCatching {
+                val diag = ArtworkAspectDiag.install(runtime)
+                runtime.onClose { runCatching { diag.close() } }
+            }
         }
         val text = MediaSettingsText.forLanguage(app.resources.configuration.locales[0].language)
         // Contract self-check off the main thread: one log line lists every profile symbol this host lacks.
@@ -114,11 +153,8 @@ class MediaIntegrationsPlugin : AmppPlugin() {
         install(text.artistGpuFix, configured.artistGpuFix && PluginProfiles.supports("artistGpuFix"), "shared:applemusic-artist-gpu-fix") {
             val fix = ArtistGpuFix.install(app, configured.artistGpuFix); runtime.onClose { runCatching { fix.close() } }; fix.status()
         }
-        install(text.fantasticLogGuard, configured.fantasticLogGuard, "shared:applemusic-fantastic-log-guard") {
-            val guard = FantasticLyricLogGuard.install(); runtime.onClose { runCatching { guard.close() } }; guard.status()
-        }
-        install(text.monetCoverColor, !standaloneHost && configured.monetMode.isEnabled && PluginProfiles.supports("monet"), "shared:applemusic-monet-cover-color") {
-            MonetIntegration(runtime, configured.monetMode).install()
+        install(text.monetCoverColor, configured.monetMode.isEnabled && PluginProfiles.supports("monet"), "shared:applemusic-monet-cover-color") {
+            MonetIntegration(runtime, configured.monetMode, standaloneHost).install()
         }
         install("Player artwork recovery", !standaloneHost && PluginProfiles.supports("playerRecovery"), "shared:applemusic-player-artwork-measurement") {
             PlayerArtworkRecovery(build).install()
@@ -139,15 +175,16 @@ class MediaIntegrationsPlugin : AmppPlugin() {
         install("Player TTML download", !standaloneHost && downloads != null && PluginProfiles.supports("contentDownloads"), "shared:applemusic-player-ttml-download") {
             PlayerContentDownloadsIntegration(build, checkNotNull(downloads)).install()
         }
-        install(text.lyricon, !standaloneHost && configured.lyricon && PluginProfiles.supports("lyricon"), "shared:applemusic-lyricon-provider") {
+        install(text.lyricon, configured.lyricon && PluginProfiles.supports("lyricon"), "shared:applemusic-lyricon-provider") {
             LyriconIntegration(app, loader, build, CurrentSongCache()).install()
         }
         val systemLyricOptions = SystemLyricDeliveryIntegration.Options(
             meizuTicker = configured.meizuTicker,
+            mediaNotificationLyrics = configured.mediaNotificationLyrics,
             superLyric = configured.superLyric,
             lyricGetter = configured.lyricGetter,
         )
-        install(text.systemLyricDelivery, !standaloneHost && systemLyricOptions.anyEnabled && PluginProfiles.supports("systemLyricDelivery"), "shared:applemusic-system-lyric-delivery") {
+        install(text.systemLyricDelivery, systemLyricOptions.anyEnabled && PluginProfiles.supports("systemLyricDelivery"), "shared:applemusic-system-lyric-delivery") {
             SystemLyricDeliveryIntegration(app, loader, build, systemLyricOptions).install()
         }
         install(text.iosControls, !standaloneHost && configured.iosControls && PluginProfiles.supports("iosControls"), "shared:applemusic-player-output-button") {
@@ -156,11 +193,6 @@ class MediaIntegrationsPlugin : AmppPlugin() {
         install(text.sharing, configured.sharing && PluginProfiles.supports("sharing"), "shared:applemusic-lyric-share-image") {
             CardSharingFeature().install(CardSharingIntegration(app, loader, build))
         }
-        // Liquid-glass player UI and glass dialog styles were removed. These four
-        // capabilities (quality dialog, More menu, delete confirmation, sleep timer)
-        // stay uninstalled even if an old settings.json still has playerGlass=true.
-        // Auto transition, liquid-glass player UI, player drag handle, system-corner chrome
-        // and the volume bar are removed in this fork. Old settings.json values are ignored.
         runCatching {
             FileLogger.init(app)
         }
@@ -205,12 +237,7 @@ class MediaIntegrationsPlugin : AmppPlugin() {
                         // hdCover/artistGpuFix stay switchable in standalone mode too:
                         // they still run there (URL upscale / artist page), only the
                         // native-player cover repair inside HdCover is gated off.
-                        featureSupport = (if (standaloneHost) listOf(
-                            "sharing", "contentDownloads", "hdCover", "artistGpuFix"
-                        ) else listOf(
-                            "lyricon", "systemLyricDelivery", "iosControls",
-                            "sharing", "contentDownloads", "monet", "hdCover", "artistGpuFix"
-                        ))
+                        featureSupport = settingsFeatureKeys(standaloneHost)
                             .associateWith(PluginProfiles::supports),
                         status = ArrayList(status),
                         onPersist = ::persist,

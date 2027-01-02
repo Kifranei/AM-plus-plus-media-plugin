@@ -153,5 +153,99 @@ class PlayerArtworkRecoveryTest {
         assertFalse(PlayerArtworkRecovery.hostTargetDrifted(0, 0, target, target))
     }
 
+    private class FakeConstraintParams(var width: Int, var height: Int, @JvmField var dimensionRatio: String?)
+    private class PlainParams(var width: Int, var height: Int)
+
+    @Test fun `switching from irregular cover back to square restores dimensionRatio`() {
+        val params = FakeConstraintParams(1272, 1272, "1:1")
+        val original = PlayerArtworkRecovery.captureCardLayout(params.width, params.height, params)
+
+        assertTrue(
+            PlayerArtworkRecovery.applyCardAspectLayout(
+                params = params,
+                original = original,
+                currentWidth = params.width,
+                currentHeight = params.height,
+                targetW = 955,
+                targetH = 1272,
+                irregular = true,
+            ) { w, h -> params.width = w; params.height = h },
+        )
+        assertEquals(955, params.width)
+        assertEquals(1272, params.height)
+        assertEquals(null, params.dimensionRatio)
+
+        assertTrue(
+            PlayerArtworkRecovery.applyCardAspectLayout(
+                params = params,
+                original = original,
+                currentWidth = params.width,
+                currentHeight = params.height,
+                targetW = 1272,
+                targetH = 1272,
+                irregular = false,
+            ) { w, h -> params.width = w; params.height = h },
+        )
+        assertEquals(1272, params.width)
+        assertEquals(1272, params.height)
+        assertEquals("1:1", params.dimensionRatio)
+
+        assertFalse(
+            PlayerArtworkRecovery.applyCardAspectLayout(
+                params = params,
+                original = original,
+                currentWidth = params.width,
+                currentHeight = params.height,
+                targetW = 1272,
+                targetH = 1272,
+                irregular = false,
+            ) { w, h -> params.width = w; params.height = h },
+        )
+    }
+
+    @Test fun `restoreNativeCardLayout restores original size and dimensionRatio even when size already matches`() {
+        val params = FakeConstraintParams(1272, 1272, "1:1")
+        val original = PlayerArtworkRecovery.captureCardLayout(params.width, params.height, params)
+
+        params.width = 955
+        params.height = 1272
+        params.dimensionRatio = null
+        assertTrue(
+            PlayerArtworkRecovery.restoreNativeCardLayout(params, original, params.width, params.height) { w, h ->
+                params.width = w; params.height = h
+            },
+        )
+        assertEquals(1272, params.width)
+        assertEquals(1272, params.height)
+        assertEquals("1:1", params.dimensionRatio)
+
+        // 宽高已等于原值但约束比例仍被清空时，必须依然恢复 "1:1" 并返回 true。
+        params.dimensionRatio = null
+        assertTrue(
+            PlayerArtworkRecovery.restoreNativeCardLayout(params, original, params.width, params.height) { w, h ->
+                params.width = w; params.height = h
+            },
+        )
+        assertEquals("1:1", params.dimensionRatio)
+    }
+
+    @Test fun `card layout helpers ignore missing dimensionRatio field safely`() {
+        val params = PlainParams(1272, 1272)
+        val original = PlayerArtworkRecovery.captureCardLayout(params.width, params.height, params)
+        assertFalse(original.hasDimensionRatio)
+        assertTrue(
+            PlayerArtworkRecovery.applyCardAspectLayout(
+                params, original, params.width, params.height, 955, 1272, irregular = true,
+            ) { w, h -> params.width = w; params.height = h },
+        )
+        assertEquals(955, params.width)
+        assertTrue(
+            PlayerArtworkRecovery.restoreNativeCardLayout(params, original, params.width, params.height) { w, h ->
+                params.width = w; params.height = h
+            },
+        )
+        assertEquals(1272, params.width)
+    }
+
     private fun JSONArray.strings() = (0 until length()).map(::getString)
 }

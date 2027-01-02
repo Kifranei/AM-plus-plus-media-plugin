@@ -29,10 +29,11 @@ internal class SystemLyricDeliveryIntegration(
 ) {
     data class Options(
         val meizuTicker: Boolean,
+        val mediaNotificationLyrics: Boolean = false,
         val superLyric: Boolean,
         val lyricGetter: Boolean,
     ) {
-        val anyEnabled get() = meizuTicker || superLyric || lyricGetter
+        val anyEnabled get() = meizuTicker || mediaNotificationLyrics || superLyric || lyricGetter
     }
 
     private var result: TargetCapabilityInstall? = null
@@ -46,6 +47,7 @@ internal class SystemLyricDeliveryIntegration(
     @Volatile private var running = false
 
     private val ticker = MeizuTickerBridge(application)
+    private val mediaNotification = MediaNotificationLyricBridge()
     private val superLyric = SuperLyricBridge()
     private val lyricGetter = LyricGetterBridge(application)
 
@@ -79,9 +81,14 @@ internal class SystemLyricDeliveryIntegration(
             val item = loader.loadClass(names.getString("itemClass"))
             val buildLyrics = model.getDeclaredMethod(names.getString("buildMethod"), pointer).apply { isAccessible = true }
             val loadLyrics = model.getDeclaredMethod(names.getString("loadMethod"), item).apply { isAccessible = true }
-            val installLyrics = PluginProfiles.method("lyrics-install-method")
-            val installedPointer = installLyrics.declaringClass.getDeclaredField(names.getString("installedPointerField"))
-                .apply { check(type == pointer); isAccessible = true }
+            // AM++ 1.7.6+ 若重构了替换歌词安装桥，降级为仅保留原生 REQUEST_MODEL/UI_BUILD 歌词投递。
+            val installLyrics = runCatching { PluginProfiles.method("lyrics-install-method") }.getOrNull()
+            val installedPointer = installLyrics?.let { method ->
+                runCatching {
+                    method.declaringClass.getDeclaredField(names.getString("installedPointerField"))
+                        .apply { check(type == pointer); isAccessible = true }
+                }.getOrNull()
+            }
             val constructor = model.getConstructor(Application::class.java)
             val nativeType = loader.loadClass("com.apple.android.music.ttml.javanative.model.SongInfo\$SongInfoNative")
             val unwrap = pointer.getMethod("get")
@@ -146,22 +153,30 @@ internal class SystemLyricDeliveryIntegration(
                     }
                 }
             })
-            hook(installLyrics, object : PluginMethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    if (param.throwable == null) runCatching {
-                        val ptr = installedPointer.get(param.thisObject) ?: param.args.getOrNull(0)
-                        capture(ptr, LyriconLyricSource.INSTALLED)
-                    }.onFailure { MediaRuntime.log("system lyric installed snapshot failed", it) }
-                }
-            })
+            if (installLyrics != null && installedPointer != null) {
+                runCatching {
+                    hook(installLyrics, object : PluginMethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            if (param.throwable == null) runCatching {
+                                val ptr = installedPointer.get(param.thisObject) ?: param.args.getOrNull(0)
+                                capture(ptr, LyriconLyricSource.INSTALLED)
+                            }.onFailure { MediaRuntime.log("system lyric installed snapshot failed", it) }
+                        }
+                    })
+                }.onFailure { MediaRuntime.log("system lyric installed hook unavailable; keeping native lyrics", it) }
+            } else {
+                MediaRuntime.log("system lyric installed bridge unavailable; keeping native lyrics")
+            }
             hook(MediaSession::class.java.getDeclaredMethod("setMetadata", MediaMetadata::class.java), object : PluginMethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (param.throwable != null) return
                     val metadata = param.args.getOrNull(0) as? MediaMetadata
+                    if (MediaNotificationLyricBridge.isPatchedMetadata(metadata)) return
                     val owner = param.thisObject as? MediaSession
                     main.post {
                         if (!scope.isActive) return@post
                         session = owner
+                        mediaNotification.attachSession(owner, metadata)
                         val id = metadata?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)?.takeIf { it.isNotBlank() }
                         val meta = id?.let {
                             LiveLyricSongMeta(
@@ -210,6 +225,7 @@ internal class SystemLyricDeliveryIntegration(
             })
 
             if (options.meizuTicker) ticker.setEnabled(true)
+            if (options.mediaNotificationLyrics) mediaNotification.setEnabled(true)
             if (options.superLyric) superLyric.setEnabled(true)
             if (options.lyricGetter) lyricGetter.setEnabled(true)
 
@@ -218,6 +234,7 @@ internal class SystemLyricDeliveryIntegration(
                 main.post {
                     main.removeCallbacksAndMessages(null)
                     ticker.destroy()
+                    mediaNotification.destroy()
                     superLyric.destroy()
                     lyricGetter.destroy()
                     playback = null
@@ -241,6 +258,7 @@ internal class SystemLyricDeliveryIntegration(
 
             val parts = buildList {
                 if (options.meizuTicker) add("魅族Ticker")
+                if (options.mediaNotificationLyrics) add("媒体通知歌词")
                 // 区分「SDK 未随插件加载」与「接收端服务未就绪/未安装」。
                 if (options.superLyric) add(when {
                     !superLyric.isSdkLoaded() -> "SuperLyric(SDK 未加载)"
@@ -273,6 +291,7 @@ internal class SystemLyricDeliveryIntegration(
 
     private fun fanout(line: LiveLyricLine?, positionMs: Long, playing: Boolean) {
         runCatching { if (options.meizuTicker) ticker.onLyric(songMeta, line, positionMs, playing) }
+        runCatching { if (options.mediaNotificationLyrics) mediaNotification.onLyric(songMeta, line, positionMs, playing) }
         runCatching { if (options.superLyric) superLyric.onLyric(songMeta, line, positionMs, playing) }
         runCatching { if (options.lyricGetter) lyricGetter.onLyric(songMeta, line, positionMs, playing) }
     }

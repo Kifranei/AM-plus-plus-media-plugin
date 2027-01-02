@@ -410,30 +410,13 @@ internal class LiveRecolor(
         if (isExcludedClassName(view.javaClass.name)) return true
         val id = view.id
         if (id != View.NO_ID && (id ushr 24) != 0x01) {
-            val entry = runCatching { view.resources.getResourceEntryName(id) }.getOrNull()?.lowercase()
-            if (entry != null && !entry.contains("mini_player") && !entry.contains("miniplayer")) {
-                if (entry.contains("lyric") || entry.startsWith("player_main") ||
-                    entry.startsWith("player_background") || entry.startsWith("player_lyrics") ||
-                    entry.contains("now_playing")) {
-                    return true
-                }
-            }
+            val entry = runCatching { view.resources.getResourceEntryName(id) }.getOrNull()
+            if (entry != null && isMonetExcludedEntryName(entry)) return true
         }
         return false
     }
 
-    private fun isExcludedClassName(name: String): Boolean {
-        val lower = name.lowercase()
-        if (lower.contains("miniplayer") || lower.contains("mini_player")) return false
-        return lower.contains("playermainfragment") ||
-            lower.contains("playerlyricsviewfragment") ||
-            lower.contains("playeractivity") ||
-            lower.contains("nowplaying") ||
-            lower.contains("lyric") ||
-            lower.contains("meshgradient") ||
-            lower.contains("artworkbackground") ||
-            lower.contains("playerbackground")
-    }
+    private fun isExcludedClassName(name: String): Boolean = isMonetExcludedClassName(name)
 
     private fun collect(view: View, scheme: MonetScheme, includeAccent: Boolean, includeSurface: Boolean, includePlayer: Boolean, into: MutableList<Target>) {
         fun add(current: Int?, includeSurface: Boolean, set: (Int) -> Unit) {
@@ -1049,4 +1032,36 @@ internal class LiveRecolor(
         const val MAX_VIEWS = 2500
         const val MAX_TARGETS = 500
     }
+}
+
+/** 排除原生播放页、歌词页以及 AM++ 1.7.6 独立 Compose 播放器子树/弹窗，保留 mini player。 */
+internal fun isMonetExcludedClassName(name: String): Boolean {
+    val lower = name.lowercase()
+    if (lower.contains("miniplayer") || lower.contains("mini_player")) return false
+    return lower.contains("playermainfragment") ||
+        lower.contains("playerlyricsviewfragment") ||
+        lower.contains("playeractivity") ||
+        lower.contains("nowplaying") ||
+        lower.contains("lyric") ||
+        lower.contains("meshgradient") ||
+        lower.contains("artworkbackground") ||
+        lower.contains("playerbackground") ||
+        lower.contains("standaloneplayer") ||
+        lower.contains("standalone_player") ||
+        lower.contains("dev.amenhancer.player.")
+}
+
+/** 按资源名排除播放页/歌词页及 1.7.6 独立播放器容器，保留 mini_player。 */
+internal fun isMonetExcludedEntryName(entry: String): Boolean {
+    val lower = entry.lowercase()
+    if (lower.contains("mini_player") || lower.contains("miniplayer")) return false
+    return lower.contains("lyric") ||
+        lower.startsWith("player_main") ||
+        lower.startsWith("player_background") ||
+        lower.startsWith("player_lyrics") ||
+        lower.contains("now_playing") ||
+        lower.contains("standalone_player") ||
+        lower.contains("standaloneplayer") ||
+        lower.contains("player_container") ||
+        lower.contains("fullplayer")
 }

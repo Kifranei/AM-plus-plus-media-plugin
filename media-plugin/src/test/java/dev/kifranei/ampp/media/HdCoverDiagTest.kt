@@ -12,6 +12,10 @@ class HdCoverDiagTest {
             "https://is1-ssl.mzstatic.com/image/thumb/Music/abc/1440x1440cc.jpg?token=<redacted>"))
         assertEquals("600x600bb", HdCoverIntegration.urlSizeSegment(
             "https://example.com/a/600x600bb.png"))
+        assertEquals("600x600bb-60", HdCoverIntegration.urlSizeSegment(
+            "https://example.com/a/600x600bb-60.jpg"))
+        assertEquals("900x1200-60", HdCoverIntegration.urlSizeSegment(
+            "https://example.com/a/900x1200-60.jpg?x=1"))
         assertEquals("{w}x{h}template", HdCoverIntegration.urlSizeSegment(
             "https://example.com/a/{w}x{h}{c}.jpg"))
         assertEquals("none", HdCoverIntegration.urlSizeSegment(null))

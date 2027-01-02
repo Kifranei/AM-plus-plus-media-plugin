@@ -20,6 +20,7 @@ internal class CoverMetadataSource(private val pipeline: CoverColorPipeline) {
             override fun after(call: PluginObservation) = guard.run(Unit) { observed(call) }
             private fun observed(call: PluginObservation) {
                 val metadata = call.arguments.firstOrNull() as? MediaMetadata ?: return
+                if (MediaNotificationLyricBridge.isPatchedMetadata(metadata)) return
                 val key = coverKey(
                     mediaId = metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_ID),
                     album = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM),

@@ -45,7 +45,6 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.darkColorScheme
 import top.yukonga.miuix.kmp.theme.lightColorScheme
-import kotlinx.coroutines.delay
 
 /**
  * Miuix (HyperOS) 插件设置页。页面标题由 AM++ 全屏页顶栏提供，这里只渲染分组和开关。
@@ -55,7 +54,7 @@ internal fun MiuixSettingsPage(
     text: MediaSettingsText,
     initial: MediaSettings,
     @Suppress("UNUSED_PARAMETER") hostVersionCode: Int,
-    oplusUnsupported: Boolean,
+    @Suppress("UNUSED_PARAMETER") oplusUnsupported: Boolean,
     featureSupport: Map<String, Boolean> = emptyMap(),
     status: List<String>,
     onPersist: (MediaSettings) -> Unit,
@@ -65,11 +64,7 @@ internal fun MiuixSettingsPage(
     val monetModes = MonetMode.values()
     val monetLabels = listOf(text.monetOff, text.monetCover, text.monetSystem)
     val currentMonetIndex = monetModes.indexOf(state.monetMode).coerceAtLeast(0)
-    // Empty map = caller did not restrict features (all supported). A
-    // non-empty map is an allow-list: unlisted features (e.g. lyricon in
-    // standalone-player mode) must stay hidden, not default to visible.
-    fun supported(feature: String) =
-        if (featureSupport.isEmpty()) true else (featureSupport[feature] ?: false)
+    fun supported(feature: String) = isSettingsFeatureSupported(feature, featureSupport)
 
     val listState = rememberLazyListState()
     LaunchedEffect(Unit) {
@@ -121,6 +116,15 @@ internal fun MiuixSettingsPage(
                             summary = text.meizuTickerDescription,
                         )
                         if (supported("systemLyricDelivery")) SwitchPreference(
+                            checked = state.mediaNotificationLyrics,
+                            onCheckedChange = {
+                                state = state.copy(mediaNotificationLyrics = it)
+                                onPersist(state)
+                            },
+                            title = text.mediaNotificationLyrics,
+                            summary = text.mediaNotificationLyricsDescription,
+                        )
+                        if (supported("systemLyricDelivery")) SwitchPreference(
                             checked = state.superLyric,
                             onCheckedChange = {
                                 state = state.copy(superLyric = it)
@@ -141,9 +145,9 @@ internal fun MiuixSettingsPage(
                     }
                 }
 
-                // hdCover/artistGpuFix run independently of iosControls/monet, so this
-                // group must always be reachable; only the ios/monet rows are gated.
-                item("playback") {
+                // hdCover/artistGpuFix run independently of legacy player options; keep the group
+                // visible whenever any row inside it is allowed by featureSupport.
+                if (supported("hdCover") || supported("artistGpuFix") || supported("iosControls") || supported("monet")) item("playback") {
                     SmallTitle(text = text.playbackAppearance)
                     GlassCard(modifier = Modifier.fillMaxWidth()) {
                         if (supported("hdCover")) SwitchPreference(
@@ -194,7 +198,7 @@ internal fun MiuixSettingsPage(
                     }
                 }
 
-                item("sharing") {
+                if (supported("sharing") || supported("contentDownloads")) item("sharing") {
                     SmallTitle(text = text.shareAndDownload)
                     GlassCard(modifier = Modifier.fillMaxWidth()) {
                         if (supported("sharing")) SwitchPreference(
@@ -214,34 +218,6 @@ internal fun MiuixSettingsPage(
                             },
                             title = text.contentDownloads,
                             summary = text.contentDownloadsDescription,
-                        )
-                    }
-                }
-
-                item("logCleanup") {
-                    SmallTitle(text = text.logCleanup)
-                    GlassCard(modifier = Modifier.fillMaxWidth()) {
-                        SwitchPreference(
-                            checked = state.fantasticLogGuard,
-                            onCheckedChange = { enabled ->
-                                if (!enabled) {
-                                    state = state.copy(fantasticLogGuard = false); onPersist(state)
-                                } else {
-                                    // 二次确认：只应在调试时开启，避免掩盖真实报错。
-                                    android.app.AlertDialog.Builder(context)
-                                        .setTitle(text.fantasticLogGuard)
-                                        .setMessage(
-                                            "此功能只应在调试时开启，正常使用可不开启：它会把 Fantastic 歌词的红色报错降级为诊断信息，" +
-                                                "可能掩盖真实问题。确定开启吗？")
-                                        .setPositiveButton("确认") { _, _ ->
-                                            state = state.copy(fantasticLogGuard = true); onPersist(state)
-                                        }
-                                        .setNegativeButton("取消", null)
-                                        .show()
-                                }
-                            },
-                            title = text.fantasticLogGuard,
-                            summary = text.fantasticLogGuardDescription,
                         )
                     }
                 }
@@ -303,6 +279,12 @@ internal fun MiuixSettingsPage(
         }
     }
 }
+
+/** 空映射表示未限制；非空映射作为白名单，未列出的功能键默认隐藏。 */
+internal fun isSettingsFeatureSupported(
+    feature: String,
+    featureSupport: Map<String, Boolean>,
+): Boolean = if (featureSupport.isEmpty()) true else (featureSupport[feature] ?: false)
 
 internal const val COMPOSE_COMPUTED_STATE_CLASS = "androidx.compose.runtime.ComputedStateKt"
 

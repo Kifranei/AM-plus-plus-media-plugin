@@ -44,18 +44,37 @@ class MediaSettingsSystemLyricTest {
     @Test fun `system lyric sinks default off and round-trip`() {
         val empty = MediaSettings.decode("{}")
         assertFalse(empty.meizuTicker)
+        assertFalse(empty.mediaNotificationLyrics)
         assertFalse(empty.superLyric)
         assertFalse(empty.lyricGetter)
         val enabled = MediaSettings(
             meizuTicker = true,
+            mediaNotificationLyrics = true,
             superLyric = true,
             lyricGetter = true,
         )
         assertEquals(enabled, MediaSettings.decode(enabled.encode()))
         assertFalse(enabled.encode().contains("desktop_lyrics"))
-        val leftover = MediaSettings.decode("{\"desktop_lyrics\":true,\"meizu_ticker\":true}")
+        val leftover = MediaSettings.decode("{\"desktop_lyrics\":true,\"meizu_ticker\":true,\"media_notification_lyrics\":true}")
         assertTrue(leftover.meizuTicker)
+        assertTrue(leftover.mediaNotificationLyrics)
         assertFalse(leftover.encode().contains("desktop_lyrics"))
+    }
+
+    @Test fun `system lyric options anyEnabled covers all four independent switches`() {
+        assertFalse(SystemLyricDeliveryIntegration.Options(false, false, false, false).anyEnabled)
+        assertTrue(SystemLyricDeliveryIntegration.Options(true, false, false, false).anyEnabled)
+        assertTrue(SystemLyricDeliveryIntegration.Options(false, true, false, false).anyEnabled)
+        assertTrue(SystemLyricDeliveryIntegration.Options(false, false, true, false).anyEnabled)
+        assertTrue(SystemLyricDeliveryIntegration.Options(false, false, false, true).anyEnabled)
+    }
+
+    @Test fun `media notification lyric throttle respects 750ms interval`() {
+        assertEquals(0L, MediaNotificationLyricBridge.patchDelayMs(Long.MIN_VALUE, 1000L))
+        assertEquals(750L, MediaNotificationLyricBridge.patchDelayMs(1000L, 1000L))
+        assertEquals(250L, MediaNotificationLyricBridge.patchDelayMs(1000L, 1500L))
+        assertEquals(0L, MediaNotificationLyricBridge.patchDelayMs(1000L, 1750L))
+        assertEquals(0L, MediaNotificationLyricBridge.patchDelayMs(1000L, 2500L))
     }
 
     @Test fun `flyme device detection matches Halcyon manufacturer brand display rules`() {

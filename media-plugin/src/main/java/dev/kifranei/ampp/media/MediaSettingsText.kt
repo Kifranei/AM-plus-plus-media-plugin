@@ -52,9 +52,6 @@ internal class MediaSettingsText private constructor(private val chinese: Boolea
     val lyricsAndMedia get() = text("歌词", "Lyrics")
     val playbackAppearance get() = text("播放页与外观", "Player screen & appearance")
     val shareAndDownload get() = text("分享与下载", "Sharing & downloads")
-    val logCleanup get() = text("日志与诊断", "Logs & diagnostics")
-    val fantasticLogGuard get() = text("抑制 Fantastic 歌词红色报错", "Suppress Fantastic lyric red error")
-    val fantasticLogGuardDescription get() = text("AM++ Fantastic 歌词找不到原生滚动监听时会打红色报错，但不闪退、会自动回退歌词显示，容易误导排查。开启后只把这一条降级为媒体增强诊断信息，其他报错不受影响。保存后重开生效。", "AM++ Fantastic lyrics log a red error when the native scroll listener is missing, but it does not crash and falls back automatically. This downgrades only that entry to media diagnostics; other errors are untouched. Reopen after saving.")
     val currentRun get() = text("本次运行状态", "Current session status")
     val autoTransition get() = text("自动过渡", "Auto-Transition")
     val enableAutoTransition get() = text("启用自动过渡", "Enable Auto-Transition")
@@ -76,6 +73,10 @@ internal class MediaSettingsText private constructor(private val chinese: Boolea
     val meizuTickerDescription get() = text(
         "通过 Flyme Ticker 通知在魅族状态栏显示当前歌词；不依赖词幕。默认关闭。",
         "Show the current lyric in the Flyme status bar via ticker notifications. Independent of Lyricon. Off by default.")
+    val mediaNotificationLyrics get() = text("媒体通知歌词", "Media notification lyrics")
+    val mediaNotificationLyricsDescription get() = text(
+        "将当前歌词写入媒体通知标题，供蓝牙设备、车机或系统媒体中心显示。默认关闭。",
+        "Write the current lyric into the media notification title for Bluetooth devices, car head units, or media centers. Off by default.")
     val superLyric get() = text("SuperLyric 投递", "SuperLyric delivery")
     val superLyricDescription get() = text(
         "向 SuperLyric 模块发送当前歌词（含逐字，若可用）。未安装模块时自动跳过。默认关闭。",
@@ -86,8 +87,8 @@ internal class MediaSettingsText private constructor(private val chinese: Boolea
         "Publish the current lyric to Lyric Getter. Skipped if the module is absent. Off by default.")
     val monetCoverColor get() = text("莫奈动态取色（Monet）", "Monet dynamic theme")
     val monetCoverColorDescription get() = text(
-        "支持歌曲封面仅控件取色，或系统动态取色全局应用（深浅色双兼容，严格保留播放页与歌词页原色）。保存后重开 Apple Music 生效。",
-        "Tint controls from the playing song's cover, or apply Android 12+ system dynamic colours across the app (Light & Dark, keeping Player and Lyrics untouched). Reopen Apple Music after saving.")
+        "支持歌曲封面仅控件取色，或系统动态取色全局应用（深浅色双兼容，严格保留播放页与歌词页原色）。若同时开启 AM++ 1.7.6 液态玻璃明暗自适应，可按实际对比度与流畅度选择是否开启。保存后重开 Apple Music 生效。",
+        "Tint controls from the playing song's cover, or apply Android 12+ system dynamic colours across the app (Light & Dark, keeping Player and Lyrics untouched). If AM++ 1.7.6 Liquid Glass adaptive contrast is enabled, choose based on readability and smoothness. Reopen Apple Music after saving.")
     val monetOff get() = text("关闭（默认，保持原样）", "Off (default, untouched)")
     val monetCover get() = text("歌曲封面取色（仅控件）", "Song cover (controls only)")
     val monetSystem get() = text("系统动态取色（全局）", "System dynamic color (whole app)")
