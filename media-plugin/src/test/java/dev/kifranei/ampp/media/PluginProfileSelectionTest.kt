@@ -131,7 +131,9 @@ class PluginProfileSelectionTest {
         // call sites guard the lookup with runCatching (PlayerArtworkRecovery resize path).
         val optionalMethods = setOf("player-artwork-resize")
         val methods = Regex("""PluginProfiles\.method\("([^"]+)"\)""").findAll(text).map { it.groupValues[1] }.toSet() - optionalMethods
-        val fields = Regex("""PluginProfiles\.field\("([^"]+)"\)""").findAll(text).map { it.groupValues[1] }.toSet()
+        // player-artwork-target-size: read only for drift diagnostics/re-sync, guarded by runCatching.
+        val optionalFields = setOf("player-artwork-target-size")
+        val fields = Regex("""PluginProfiles\.field\("([^"]+)"\)""").findAll(text).map { it.groupValues[1] }.toSet() - optionalFields
         assertTrue(methods.size > 20 && fields.size > 20)
         entries().forEach { entry ->
             val doc = document(entry)

@@ -17,41 +17,55 @@ class LyriconSongStateTest {
         state.metadata(Song(id = "1"))
         state.lyrics(native, installed = true)
         assertNull(output.last()?.lyrics?.single()?.translation)
+        assertNull(output.last()?.lyrics?.single()?.roma)
         state.auxiliary(LyriconAuxiliarySelection(translation = true))
         assertEquals("你好", output.last()?.lyrics?.single()?.translation)
+        assertNull(output.last()?.lyrics?.single()?.roma)
         state.auxiliary(LyriconAuxiliarySelection())
         assertNull(output.last()?.lyrics?.single()?.translation)
-        state.auxiliary(LyriconAuxiliarySelection(pronunciation = true))
-        assertEquals("hello", output.last()?.lyrics?.single()?.translation)
         assertNull(output.last()?.lyrics?.single()?.roma)
+        state.auxiliary(LyriconAuxiliarySelection(pronunciation = true))
+        assertNull(output.last()?.lyrics?.single()?.translation)
+        assertEquals("hello", output.last()?.lyrics?.single()?.roma)
         state.auxiliary(LyriconAuxiliarySelection(translation = true, pronunciation = true))
         assertEquals("你好", output.last()?.lyrics?.single()?.translation)
+        assertEquals("hello", output.last()?.lyrics?.single()?.roma)
         assertTrue(output.last()?.lyrics?.single()?.isAlignedRight == true)
         assertEquals("backing", output.last()?.lyrics?.single()?.secondary)
         assertEquals("你好", native.lyrics?.single()?.translation)
         assertEquals("hello", native.lyrics?.single()?.roma)
     }
 
-    @Test fun `selected pronunciation fills a line without translation and hidden words stay hidden`() {
+    @Test fun `selected pronunciation stays in roma slot and never overwrites translation`() {
         val stateOutput = mutableListOf<Song?>()
         val state = LyriconSongState(stateOutput::add)
         state.auxiliary(LyriconAuxiliarySelection(translation = true, pronunciation = true))
         state.metadata(Song(id = "1"))
         state.lyrics(Song(id = "1", lyrics = listOf(RichLyricLine(text = "字", roma = "zi",
             translationWords = listOf(LyricWord(text = "stale"))))))
-        assertEquals("zi", stateOutput.last()?.lyrics?.single()?.normalize()?.translation)
+        val pushed = stateOutput.last()?.lyrics?.single()?.normalize()
+        assertNull(pushed?.translation)
+        assertEquals("zi", pushed?.roma)
+        assertFalse(state.currentHasTranslation)
+        assertTrue(state.currentHasRoma)
+        assertFalse(state.translationComplete)
         state.auxiliary(LyriconAuxiliarySelection())
-        assertNull(stateOutput.last()?.lyrics?.single()?.normalize()?.translation)
+        val cleared = stateOutput.last()?.lyrics?.single()?.normalize()
+        assertNull(cleared?.translation)
+        assertNull(cleared?.roma)
         state.metadata(Song(id = "2"))
         assertTrue(stateOutput.last()?.lyrics.isNullOrEmpty())
     }
 
     @Test fun `new lyric replacement cannot borrow subtitles from an earlier version`() {
+        var now = 1_000L
         val output = mutableListOf<Song?>()
-        val state = LyriconSongState(output::add)
+        val state = LyriconSongState({ now }, output::add)
         state.auxiliary(LyriconAuxiliarySelection(translation = true))
         state.metadata(Song(id = "1"))
         state.lyrics(Song(id = "1", lyrics = listOf(RichLyricLine(text = "old", translation = "旧"))), installed = true)
+        // Genuine replacement after the install race window.
+        now += LyriconSongState.RACE_WINDOW_MS + 100L
         state.lyrics(lyrics("1", "replacement"), installed = true)
         assertEquals("replacement", output.last()?.lyrics?.single()?.text)
         assertNull(output.last()?.lyrics?.single()?.translation)
@@ -216,5 +230,280 @@ class LyriconSongStateTest {
         state.lyrics(richLyrics("6786665722", "new prophecy line", translation = null), LyriconLyricSource.INSTALLED)
         assertEquals("new prophecy line", output.last()?.lyrics?.single()?.text)
         assertNull(output.last()?.lyrics?.single()?.translation)
+    }
+
+    @Test fun `stale untranslated install cannot wipe translated replacement in race window`() {
+        var now = 50_000L
+        val output = mutableListOf<Song?>()
+        val state = LyriconSongState({ now }, output::add)
+        state.auxiliary(LyriconAuxiliarySelection(translation = true))
+        state.metadata(Song(id = "1828816996"))
+
+        // 15:46:30.509 translated replacement: 26 lines, translated=22, word timing.
+        state.lyrics(
+            Song(id = "1828816996", lyrics = listOf(
+                RichLyricLine(text = "Washing what you know out to sea, yeah",
+                    translation = "洗你读到海上，是的",
+                    words = listOf(LyricWord(text = "Washing", begin = 0, end = 500, duration = 500))),
+                RichLyricLine(text = "You can see your life", translation = "你今晚可以看到你的生活"),
+            )),
+            LyriconLyricSource.INSTALLED,
+        )
+        assertTrue(state.currentHasTranslation)
+
+        // 175ms later the host installs native lyrics: fewer lines, no translation.
+        now += 175L
+        state.lyrics(lyrics("1828816996", "Washing what you know out to sea, yeah"),
+            LyriconLyricSource.INSTALLED)
+        assertTrue(state.currentHasTranslation)
+        assertEquals(2, output.last()?.lyrics?.size)
+        assertEquals("洗你读到海上，是的", output.last()?.lyrics?.first()?.translation)
+
+        // A genuine replacement after the race window still updates.
+        now += LyriconSongState.RACE_WINDOW_MS + 100L
+        state.lyrics(lyrics("1828816996", "genuine replacement"), LyriconLyricSource.INSTALLED)
+        assertEquals("genuine replacement", output.last()?.lyrics?.single()?.text)
+        assertFalse(state.currentHasTranslation)
+    }
+
+    @Test fun `translation retry can upgrade installed lyrics with same text`() {
+        val output = mutableListOf<Song?>()
+        val state = LyriconSongState(output::add)
+        state.auxiliary(LyriconAuxiliarySelection(translation = true))
+        state.metadata(Song(id = "6767506496"))
+        state.lyrics(lyrics("6767506496", "I shouldn't blame myself"), LyriconLyricSource.INSTALLED)
+        assertFalse(state.currentHasTranslation)
+        assertTrue(state.translationSelected)
+        assertNull(output.last()?.lyrics?.single()?.translation)
+
+        // Bounded retry re-requests through the request model 5s later.
+        state.lyrics(
+            Song(id = "6767506496", lyrics = listOf(RichLyricLine(
+                text = "I shouldn't blame myself", translation = "我不应该责怪自己"))),
+            LyriconLyricSource.REQUEST_MODEL,
+        )
+        assertTrue(state.currentHasTranslation)
+        assertEquals("我不应该责怪自己", output.last()?.lyrics?.single()?.translation)
+    }
+
+    @Test fun `translation retry cannot replace different text or lose word timing`() {
+        val output = mutableListOf<Song?>()
+        val state = LyriconSongState(output::add)
+        state.auxiliary(LyriconAuxiliarySelection(translation = true))
+        state.metadata(Song(id = "1"))
+        state.lyrics(richLyrics("1", "installed line", translation = null), LyriconLyricSource.INSTALLED)
+
+        // Same text + translation but no word timing: keep installed word timing.
+        state.lyrics(
+            Song(id = "1", lyrics = listOf(RichLyricLine(text = "installed line", translation = "译文"))),
+            LyriconLyricSource.REQUEST_MODEL,
+        )
+        assertEquals(LyriconLyricSource.INSTALLED, state.currentSource)
+        assertFalse(state.currentHasTranslation)
+
+        // Different text from the request model never overwrites installed lyrics.
+        state.lyrics(richLyrics("1", "other line", "其它译文"), LyriconLyricSource.REQUEST_MODEL)
+        assertEquals("installed line", output.last()?.lyrics?.single()?.text)
+        assertFalse(state.currentHasTranslation)
+    }
+
+    @Test fun `partial translation accepts fuller retry and ui build upgrade`() {
+        val output = mutableListOf<Song?>()
+        val state = LyriconSongState(output::add)
+        state.auxiliary(LyriconAuxiliarySelection(translation = true))
+        state.metadata(Song(id = "1"))
+        fun song(translated: Int) = Song(id = "1", lyrics = (0 until 4).map { i ->
+            RichLyricLine(text = "line$i", translation = if (i < translated) "译$i" else null)
+        })
+        // Installed snapshot with partial translation (1/4).
+        state.lyrics(song(1), LyriconLyricSource.INSTALLED)
+        assertFalse(state.translationComplete)
+        // Retry through the request model brings the full translation:
+        // presence of some translation must not reject the upgrade.
+        state.lyrics(song(4), LyriconLyricSource.REQUEST_MODEL)
+        assertTrue(state.translationComplete)
+        assertEquals("译3", output.last()?.lyrics?.last()?.translation)
+
+        // Same for a UI_BUILD upgrade over a partial installed snapshot,
+        // and a same/lower ratio UI snapshot must not churn it back.
+        val state2 = LyriconSongState(output::add)
+        state2.auxiliary(LyriconAuxiliarySelection(translation = true))
+        state2.metadata(Song(id = "1"))
+        state2.lyrics(song(1), LyriconLyricSource.INSTALLED)
+        state2.lyrics(song(3), LyriconLyricSource.UI_BUILD)
+        assertEquals("译2", output.last()?.lyrics?.get(2)?.translation)
+        state2.lyrics(song(1), LyriconLyricSource.UI_BUILD)
+        assertEquals("译2", output.last()?.lyrics?.get(2)?.translation)
+    }
+
+    @Test fun `roma filled subtitle counts complete when pronunciation selected`() {
+        val output = mutableListOf<Song?>()
+        val state = LyriconSongState(output::add)
+        state.auxiliary(LyriconAuxiliarySelection(translation = true, pronunciation = true))
+        state.metadata(Song(id = "1"))
+        state.lyrics(Song(id = "1", lyrics = listOf(
+            RichLyricLine(text = "字", roma = "zi"),
+            RichLyricLine(text = "词", roma = "ci"),
+        )), LyriconLyricSource.INSTALLED)
+        assertFalse(state.translationComplete)
+        assertTrue(state.subtitleComplete)
+        assertTrue(state.pronunciationSelected)
+    }
+
+    @Test fun `auxiliary switch always forces republish even when track only has roma`() {
+        val output = mutableListOf<Song?>()
+        val state = LyriconSongState(output::add)
+        state.metadata(Song(id = "1542953977"))
+        state.lyrics(Song(id = "1542953977", lyrics = listOf(
+            RichLyricLine(text = "初めての", roma = "hajimete no"),
+        )), LyriconLyricSource.REQUEST_MODEL)
+        val before = output.size
+        state.auxiliary(LyriconAuxiliarySelection(translation = false, pronunciation = true))
+        assertEquals(before + 1, output.size)
+        assertNull(output.last()?.lyrics?.single()?.translation)
+        assertEquals("hajimete no", output.last()?.lyrics?.single()?.roma)
+
+        state.auxiliary(LyriconAuxiliarySelection(translation = true, pronunciation = true))
+        assertEquals(before + 2, output.size)
+        assertNull(output.last()?.lyrics?.single()?.translation)
+        assertEquals("hajimete no", output.last()?.lyrics?.single()?.roma)
+        assertFalse(state.translationComplete)
+    }
+
+    @Test fun `same-text sources merge translation and roma without borrowing across different text`() {
+        var now = 1_000L
+        val output = mutableListOf<Song?>()
+        val state = LyriconSongState({ now }, output::add)
+        state.auxiliary(LyriconAuxiliarySelection(translation = true, pronunciation = true))
+        state.metadata(Song(id = "1542953977"))
+
+        // 场景 A：INSTALLED 先有翻译无发音，随后 REQUEST_MODEL 带来同文本发音，只补全 roma 并保留翻译与来源。
+        state.lyrics(Song(id = "1542953977", lyrics = listOf(
+            RichLyricLine(text = "line1", translation = "译文1", words = listOf(LyricWord(text = "line1"))),
+        )), LyriconLyricSource.INSTALLED)
+        state.lyrics(Song(id = "1542953977", lyrics = listOf(
+            RichLyricLine(text = "line1", roma = "roma1"),
+        )), LyriconLyricSource.REQUEST_MODEL)
+        assertEquals(LyriconLyricSource.INSTALLED, state.currentSource)
+        assertEquals("译文1", output.last()?.lyrics?.single()?.translation)
+        assertEquals("roma1", output.last()?.lyrics?.single()?.roma)
+
+        // 场景 B：不同文本替换（越过竞态窗口）不会借用旧翻译或旧 roma。
+        now += LyriconSongState.RACE_WINDOW_MS + 100L
+        state.lyrics(Song(id = "1542953977", lyrics = listOf(
+            RichLyricLine(text = "new-line", words = listOf(LyricWord(text = "new-line"))),
+        )), LyriconLyricSource.INSTALLED)
+        assertNull(output.last()?.lyrics?.single()?.translation)
+        assertNull(output.last()?.lyrics?.single()?.roma)
+    }
+
+    @Test fun `mergeTranslations and auxiliary toggles preserve isAlignedRight and agentSummary`() {
+        val output = mutableListOf<Song?>()
+        val state = LyriconSongState(output::add)
+        state.metadata(Song(id = "1679278167"))
+        val summary = "v1(person):1,v2(person):1,v1000(other):1"
+        state.lyrics(
+            Song(
+                id = "1679278167",
+                lyrics = listOf(
+                    RichLyricLine(text = "lead", roma = "r0", isAlignedRight = false),
+                    RichLyricLine(text = "duet", roma = "r1", isAlignedRight = true),
+                    RichLyricLine(text = "call", roma = "r2", isAlignedRight = true),
+                ),
+            ),
+            LyriconLyricSource.REQUEST_MODEL,
+            summary,
+        )
+        assertEquals(summary, state.currentAgentSummary)
+        state.mergeTranslations("1679278167", mapOf(0 to "主", 1 to "副", 2 to "呼"))
+        state.auxiliary(LyriconAuxiliarySelection(translation = true, pronunciation = true))
+        assertEquals(listOf(false, true, true), output.last()?.lyrics?.map { it.isAlignedRight })
+        assertEquals(listOf("主", "副", "呼"), output.last()?.lyrics?.map { it.translation })
+        assertEquals(listOf("r0", "r1", "r2"), output.last()?.lyrics?.map { it.roma })
+        assertEquals(summary, state.currentAgentSummary)
+
+        state.auxiliary(LyriconAuxiliarySelection(translation = false, pronunciation = true))
+        assertEquals(listOf(false, true, true), output.last()?.lyrics?.map { it.isAlignedRight })
+        assertEquals(summary, state.currentAgentSummary)
+    }
+
+    @Test fun `same-text cross-source merges and retries preserve alignment and summary bidirectionally`() {
+        var now = 1_000L
+        val output = mutableListOf<Song?>()
+        val state = LyriconSongState({ now }, output::add)
+        state.auxiliary(LyriconAuxiliarySelection(translation = true, pronunciation = true))
+        state.metadata(Song(id = "1679278167"))
+
+        // 场景 A：INSTALLED 有右对齐和声部摘要，随后同文本无声部 REQUEST_MODEL 翻译重试升级，保留右对齐与摘要。
+        val richSummary = "v1(person):1,v1000(group):1"
+        state.lyrics(
+            Song(
+                id = "1679278167",
+                lyrics = listOf(
+                    RichLyricLine(text = "a", isAlignedRight = false, words = listOf(LyricWord(text = "a"))),
+                    RichLyricLine(text = "b", isAlignedRight = true, words = listOf(LyricWord(text = "b"))),
+                ),
+            ),
+            LyriconLyricSource.INSTALLED,
+            richSummary,
+        )
+        state.lyrics(
+            Song(
+                id = "1679278167",
+                lyrics = listOf(
+                    RichLyricLine(text = "a", translation = "甲", words = listOf(LyricWord(text = "a"))),
+                    RichLyricLine(text = "b", translation = "乙", words = listOf(LyricWord(text = "b"))),
+                ),
+            ),
+            LyriconLyricSource.REQUEST_MODEL,
+            "none",
+        )
+        assertEquals(listOf(false, true), output.last()?.lyrics?.map { it.isAlignedRight })
+        assertEquals(listOf("甲", "乙"), output.last()?.lyrics?.map { it.translation })
+        assertEquals(richSummary, state.currentAgentSummary)
+
+        // 场景 B：INSTALLED 有翻译但无右对齐，同文本 UI_BUILD 被拒收时仍补齐右对齐与摘要并重推。
+        state.metadata(Song(id = "200"))
+        state.lyrics(
+            Song(
+                id = "200",
+                lyrics = listOf(
+                    RichLyricLine(text = "x", translation = "译x", words = listOf(LyricWord(text = "x"))),
+                    RichLyricLine(text = "y", translation = "译y", words = listOf(LyricWord(text = "y"))),
+                ),
+            ),
+            LyriconLyricSource.INSTALLED,
+            "none",
+        )
+        assertEquals(listOf(false, false), output.last()?.lyrics?.map { it.isAlignedRight })
+        val uiSummary = "v1(person):1,v2(person):1"
+        state.lyrics(
+            Song(
+                id = "200",
+                lyrics = listOf(
+                    RichLyricLine(text = "x", isAlignedRight = false, words = listOf(LyricWord(text = "x"))),
+                    RichLyricLine(text = "y", isAlignedRight = true, words = listOf(LyricWord(text = "y"))),
+                ),
+            ),
+            LyriconLyricSource.UI_BUILD,
+            uiSummary,
+        )
+        assertEquals(LyriconLyricSource.INSTALLED, state.currentSource)
+        assertEquals(listOf("译x", "译y"), output.last()?.lyrics?.map { it.translation })
+        assertEquals(listOf(false, true), output.last()?.lyrics?.map { it.isAlignedRight })
+        assertEquals(uiSummary, state.currentAgentSummary)
+
+        // 场景 C：越过竞态窗口后不同文本替换，不借用旧 right-align 或旧摘要。
+        now += LyriconSongState.RACE_WINDOW_MS + 100L
+        state.lyrics(
+            Song(
+                id = "200",
+                lyrics = listOf(RichLyricLine(text = "new-solo", isAlignedRight = false)),
+            ),
+            LyriconLyricSource.INSTALLED,
+            "v1(person):1",
+        )
+        assertEquals(listOf(false), output.last()?.lyrics?.map { it.isAlignedRight })
+        assertEquals("v1(person):1", state.currentAgentSummary)
     }
 }

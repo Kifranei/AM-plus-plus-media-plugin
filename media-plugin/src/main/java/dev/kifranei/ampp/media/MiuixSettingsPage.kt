@@ -45,7 +45,6 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.darkColorScheme
 import top.yukonga.miuix.kmp.theme.lightColorScheme
-import kotlinx.coroutines.delay
 
 /**
  * Miuix (HyperOS) 插件设置页。页面标题由 AM++ 全屏页顶栏提供，这里只渲染分组和开关。
@@ -55,7 +54,7 @@ internal fun MiuixSettingsPage(
     text: MediaSettingsText,
     initial: MediaSettings,
     @Suppress("UNUSED_PARAMETER") hostVersionCode: Int,
-    oplusUnsupported: Boolean,
+    @Suppress("UNUSED_PARAMETER") oplusUnsupported: Boolean,
     featureSupport: Map<String, Boolean> = emptyMap(),
     status: List<String>,
     onPersist: (MediaSettings) -> Unit,
@@ -65,7 +64,7 @@ internal fun MiuixSettingsPage(
     val monetModes = MonetMode.values()
     val monetLabels = listOf(text.monetOff, text.monetCover, text.monetSystem)
     val currentMonetIndex = monetModes.indexOf(state.monetMode).coerceAtLeast(0)
-    fun supported(feature: String) = featureSupport[feature] ?: true
+    fun supported(feature: String) = isSettingsFeatureSupported(feature, featureSupport)
 
     val listState = rememberLazyListState()
     LaunchedEffect(Unit) {
@@ -117,6 +116,15 @@ internal fun MiuixSettingsPage(
                             summary = text.meizuTickerDescription,
                         )
                         if (supported("systemLyricDelivery")) SwitchPreference(
+                            checked = state.mediaNotificationLyrics,
+                            onCheckedChange = {
+                                state = state.copy(mediaNotificationLyrics = it)
+                                onPersist(state)
+                            },
+                            title = text.mediaNotificationLyrics,
+                            summary = text.mediaNotificationLyricsDescription,
+                        )
+                        if (supported("systemLyricDelivery")) SwitchPreference(
                             checked = state.superLyric,
                             onCheckedChange = {
                                 state = state.copy(superLyric = it)
@@ -137,9 +145,35 @@ internal fun MiuixSettingsPage(
                     }
                 }
 
-                if (supported("iosControls") || supported("monet")) item("playback") {
+                // hdCover/artistGpuFix run independently of legacy player options; keep the group
+                // visible whenever any row inside it is allowed by featureSupport.
+                if (supported("hdCover") || supported("artistGpuFix") || supported("iosControls") || supported("monet")) item("playback") {
                     SmallTitle(text = text.playbackAppearance)
                     GlassCard(modifier = Modifier.fillMaxWidth()) {
+                        if (supported("hdCover")) SwitchPreference(
+                            checked = state.hdCover,
+                            onCheckedChange = {
+                                state = state.copy(hdCover = it)
+                                onPersist(state)
+                            },
+                            title = text.hdCover,
+                            summary = text.hdCoverDescription,
+                        )
+                        if (supported("hdCover")) SwitchPreference(
+                            checked = state.hdCoverHome,
+                            onCheckedChange = {
+                                state = state.copy(hdCoverHome = it)
+                                onPersist(state)
+                            },
+                            title = text.hdCoverHome,
+                            summary = text.hdCoverHomeDescription,
+                        )
+                        if (supported("artistGpuFix")) SwitchPreference(
+                            checked = state.artistGpuFix,
+                            onCheckedChange = { state = state.copy(artistGpuFix = it); onPersist(state) },
+                            title = text.artistGpuFix,
+                            summary = text.artistGpuFixDescription,
+                        )
                         if (supported("iosControls")) SwitchPreference(
                             checked = state.iosControls,
                             onCheckedChange = {
@@ -164,7 +198,7 @@ internal fun MiuixSettingsPage(
                     }
                 }
 
-                item("sharing") {
+                if (supported("sharing") || supported("contentDownloads")) item("sharing") {
                     SmallTitle(text = text.shareAndDownload)
                     GlassCard(modifier = Modifier.fillMaxWidth()) {
                         if (supported("sharing")) SwitchPreference(
@@ -245,6 +279,12 @@ internal fun MiuixSettingsPage(
         }
     }
 }
+
+/** 空映射表示未限制；非空映射作为白名单，未列出的功能键默认隐藏。 */
+internal fun isSettingsFeatureSupported(
+    feature: String,
+    featureSupport: Map<String, Boolean>,
+): Boolean = if (featureSupport.isEmpty()) true else (featureSupport[feature] ?: false)
 
 internal const val COMPOSE_COMPUTED_STATE_CLASS = "androidx.compose.runtime.ComputedStateKt"
 

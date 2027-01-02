@@ -8,6 +8,7 @@ import android.graphics.drawable.DrawableWrapper
 import android.graphics.drawable.LayerDrawable
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
@@ -45,6 +46,134 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
          */
         internal fun shouldResizeHost(hostAutoMixActive: Boolean, transitionActive: Boolean): Boolean =
             !(hostAutoMixActive && transitionActive)
+
+        /**
+         * Defer card resizing / host resize sync while the host size animation is running
+         * (play/pause scale on seek). Scale/translation alone must NOT defer:
+         * the card's resting transform is not identity, so deferring on it
+         * left the card square indefinitely (2026-12-29 device test).
+         * Resizing the irregular card mid-animation shifts its scale anchor
+         * sideways for a few frames, and the host resize call cancels the
+         * running animation outright (sheet dismiss included, so back
+         * appears to do nothing until the activity finishes). The pre-draw
+         * watch retries every frame, so the sync lands right after the
+         * animation settles.
+         */
+        internal fun shouldDeferArtworkSync(sizeAnimationRunning: Boolean): Boolean =
+            sizeAnimationRunning
+
+        /** Ratios this close to 1 are a normal square cover: the host owns that card entirely. */
+        internal const val IRREGULAR_RATIO_EPS = 0.01f
+
+        /**
+         * Frame the artwork ImageView must have inside the irregular card, or null when nothing is
+         * to be done. The host lays the card's children out at the square slot size (observed
+         * image=1272x1272 inside card=955x1272 at the end of the play/pause scale animation,
+         * 2026-12-29 19:56:31.086 / 15:23:08.602 / 15:29:26.040). With FIT_CENTER that puts the
+         * portrait cover at tx=(1272-955)/2≈159 and the card clips it: a dark band on the left
+         * (~1/6 of the card) and the right edge cut off. The image must always fill the card's
+         * padded box; it is only corrected while the card is laid out at the plugin's irregular
+         * target, so host-owned shapes (square covers, video, transitions) are never touched.
+         */
+        internal fun alignedImageFrame(
+            cardW: Int, cardH: Int,
+            padL: Int, padT: Int, padR: Int, padB: Int,
+            target: Pair<Int, Int>?,
+            imgL: Int, imgT: Int, imgR: Int, imgB: Int,
+        ): IntArray? {
+            if (target == null) return null
+            if (cardW != target.first || cardH != target.second) return null
+            val l = padL
+            val t = padT
+            val r = cardW - padR
+            val b = cardH - padB
+            if (r <= l || b <= t) return null
+            if (imgL == l && imgT == t && imgR == r && imgB == b) return null
+            return intArrayOf(l, t, r, b)
+        }
+
+        /** Host's own saved artwork target (fragment.c.M) drifted away from the size the plugin synced. */
+        internal fun hostTargetDrifted(hostW: Int, hostH: Int, synced: Pair<Int, Int>?, target: Pair<Int, Int>): Boolean =
+            synced == target && hostW > 0 && hostH > 0 && (hostW != target.first || hostH != target.second)
+
+        /** Fit [ratio] (w/h) inside a square box of [side], touching one pair of edges. */
+        internal fun fitRatioInSquare(side: Int, ratio: Float): Pair<Int, Int> =
+            if (ratio >= 1f) side to (side / ratio).toInt().coerceAtLeast(1)
+            else (side * ratio).toInt().coerceAtLeast(1) to side
+
+        /** 保存卡片原始宽高与 ConstraintLayout 的 dimensionRatio，便于切回正方形或原生尺寸时完整还原。 */
+        internal data class SavedCardLayout(
+            val width: Int,
+            val height: Int,
+            val hasDimensionRatio: Boolean,
+            val dimensionRatio: String?,
+        )
+
+        internal fun readDimensionRatio(params: Any): Pair<Boolean, String?> =
+            runCatching {
+                val field = params.javaClass.getField("dimensionRatio").apply { isAccessible = true }
+                true to (field.get(params) as? String)
+            }.getOrElse { false to null }
+
+        /** 仅当字段存在且值实际变化时写入，返回是否发生修改。 */
+        internal fun writeDimensionRatio(params: Any, ratio: String?): Boolean =
+            runCatching {
+                val field = params.javaClass.getField("dimensionRatio").apply { isAccessible = true }
+                val current = field.get(params) as? String
+                if (current == ratio) false
+                else {
+                    field.set(params, ratio)
+                    true
+                }
+            }.getOrDefault(false)
+
+        internal fun captureCardLayout(width: Int, height: Int, params: Any): SavedCardLayout {
+            val (hasRatio, ratio) = readDimensionRatio(params)
+            return SavedCardLayout(width, height, hasRatio, ratio)
+        }
+
+        /** 恢复卡片原生尺寸及原 dimensionRatio；即使宽高已相同但约束比例仍被清空也会返回 true。 */
+        internal fun restoreNativeCardLayout(
+            params: Any,
+            original: SavedCardLayout,
+            currentWidth: Int,
+            currentHeight: Int,
+            setSize: (Int, Int) -> Unit,
+        ): Boolean {
+            var changed = false
+            if (currentWidth != original.width || currentHeight != original.height) {
+                setSize(original.width, original.height)
+                changed = true
+            }
+            if (original.hasDimensionRatio && writeDimensionRatio(params, original.dimensionRatio)) {
+                changed = true
+            }
+            return changed
+        }
+
+        /** 异形封面清空 dimensionRatio 以避免拉伸，正方形封面则同步恢复原始 dimensionRatio。 */
+        internal fun applyCardAspectLayout(
+            params: Any,
+            original: SavedCardLayout,
+            currentWidth: Int,
+            currentHeight: Int,
+            targetW: Int,
+            targetH: Int,
+            irregular: Boolean,
+            setSize: (Int, Int) -> Unit,
+        ): Boolean {
+            var changed = false
+            val targetRatio = if (irregular) null else original.dimensionRatio
+            if (original.hasDimensionRatio && writeDimensionRatio(params, targetRatio)) {
+                changed = true
+            }
+            if (currentWidth != targetW || currentHeight != targetH) {
+                setSize(targetW, targetH)
+                changed = true
+            }
+            return changed
+        }
+
 
         /** 沿包装链向内解包，直到 [next] 返回 null；带深度上限防止环引用。 */
         internal fun <T : Any> innermost(root: T, maxDepth: Int = MAX_UNWRAP_DEPTH, next: (T) -> T?): T {
@@ -117,10 +246,16 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
         val videoMode = PluginProfiles.field("player-artwork-video-mode")
         val sizeAnimation = PluginProfiles.field("player-artwork-size-animation")
         val resizeMethod = runCatching { PluginProfiles.method("player-artwork-resize") }.getOrNull()
-        val originals = WeakHashMap<View, Pair<Int, Int>>()
+        val hostTargetField = runCatching { PluginProfiles.field("player-artwork-target-size") }.getOrNull()
+        val originals = WeakHashMap<View, SavedCardLayout>()
         val owners = WeakHashMap<View, WeakReference<Any>>()
         val syncedSizes = WeakHashMap<View, Pair<Int, Int>>()
         val watches = WeakHashMap<View, ArtworkAspectWatch>()
+        // Card -> irregular (non-square) target the plugin pinned; drives the image aligner.
+        val irregularTargets = WeakHashMap<View, Pair<Int, Int>>()
+        val aligners = WeakHashMap<View, ArtworkImageAligner>()
+        val pendingRetries = WeakHashMap<View, Runnable>()
+        val lastResync = WeakHashMap<View, Long>()
         val scope = PluginScope()
         val uiHandler = Handler(Looper.getMainLooper())
         var hostRoot: WeakReference<View>? = null
@@ -134,12 +269,15 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
         fun nativeSize(view: View) {
             val original = originals[view] ?: return
             val params = view.layoutParams ?: return
-            if (params.width != original.first || params.height != original.second) {
-                params.width = original.first
-                params.height = original.second
+            if (restoreNativeCardLayout(params, original, params.width, params.height) { w, h ->
+                    params.width = w
+                    params.height = h
+                }
+            ) {
                 view.layoutParams = params
             }
             syncedSizes.remove(view)
+            irregularTargets.remove(view)
         }
 
         fun hasTransitionText(view: View): Boolean {
@@ -158,13 +296,64 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
             val image = card.findViewById<ImageView>(
                 root.resources.getIdentifier(imageIdName, "id", build.packageName),
             ) ?: return
+            if (image.scaleType != ImageView.ScaleType.FIT_CENTER) {
+                image.scaleType = ImageView.ScaleType.FIT_CENTER
+            }
+            // Keep the image's frame derived from the card in every layout pass, including the
+            // ones the host runs while its size animation is active (when the sync below defers).
+            val existingAligner = aligners[card]
+            if (existingAligner == null || existingAligner.image !== image) {
+                existingAligner?.detach()
+                ArtworkImageAligner(
+                    card, image,
+                    target = { irregularTargets[card] },
+                    enabled = {
+                        scope.isActive && !hostTransitionActive &&
+                            owners[card]?.get()?.let { o -> runCatching { videoMode.getBoolean(o) }.getOrDefault(false) } != true
+                    },
+                    describe = {
+                        val o = owners[card]?.get()
+                        val anim = o?.let { runCatching { (sizeAnimation.get(it) as? Animator)?.isRunning }.getOrNull() }
+                        val hostTarget = o?.let { runCatching { hostTargetField?.get(it) as? android.util.Size }.getOrNull() }
+                        "sizeAnim=$anim hostTarget=$hostTarget synced=${syncedSizes[card]?.let { "${it.first}x${it.second}" }}"
+                    },
+                ).also { aligners[card] = it; it.attach() }
+            }
+            val ownerForAnim = owners[card]?.get()
+            val sizeAnimationRunning = ownerForAnim != null &&
+                (runCatching { sizeAnimation.get(ownerForAnim) as? Animator }.getOrNull()?.isRunning == true)
+            if (shouldDeferArtworkSync(sizeAnimationRunning)) {
+                // Paused state stops pre-draw passes, so a deferred sync
+                // would never run and the refilled portrait cover stays
+                // shifted in the square slot. Retry after the animation.
+                // One pending retry per root: the pre-draw watch calls this every frame while
+                // the animation runs, which used to stack dozens of delayed passes.
+                if (pendingRetries[root] == null) {
+                    val retry = Runnable {
+                        pendingRetries.remove(root)
+                        if (scope.isActive) applyAspectNow(root)
+                    }
+                    pendingRetries[root] = retry
+                    root.postDelayed(retry, 400L)
+                }
+                return
+            }
             // 圆角/过渡/图层包装的 intrinsic 尺寸可能是各层最大值（常为正方形），需解包到真实封面。
-            val rawDrawable = image.drawable ?: return
-            val (width, height) = drawableDimensions(rawDrawable)
-            if (width <= 0 || height <= 0) return
             val side = minOf(container.width, container.height)
             if (side <= 0) return
-            val imageRatio = width.toFloat() / height.toFloat()
+            val rawDrawable = image.drawable
+            val (width, height) = rawDrawable?.let { drawableDimensions(it) } ?: (0 to 0)
+            // Cover not loaded yet (black placeholder): pre-size the card
+            // from the current track's MediaSession artwork ratio, checked
+            // per track, instead of keeping the previous track's shape
+            // (portrait rectangle for a square cover and vice versa).
+            // Blank drawable: only lastRatio (recorded from the artwork
+            // ImageView itself, plus metadata) is used. lastMetadataRatio
+            // is deliberately not a fallback here: MediaSession metadata
+            // can already describe the preloaded next track, which would
+            // pre-size this card to the wrong shape.
+            val imageRatio = if (width > 0 && height > 0) width.toFloat() / height.toFloat()
+                else ArtworkAspectDiag.lastRatio ?: return
             // During a crossfade the ImageView can still hold the previous track's
             // irregular drawable after MediaSession metadata already describes the next
             // normal cover. Trust the fresh metadata ratio so the next square cover is not
@@ -181,22 +370,27 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
                         "metadata=$metadataRatio source=${width}x$height",
                 )
             }
-            val targetW: Int
-            val targetH: Int
-            if (ratio >= 1f) { targetW = side; targetH = (side / ratio).toInt().coerceAtLeast(1) }
-            else { targetH = side; targetW = (side * ratio).toInt().coerceAtLeast(1) }
+            val (targetW, targetH) = fitRatioInSquare(side, ratio)
+            val irregular = kotlin.math.abs(ratio - 1f) > IRREGULAR_RATIO_EPS
+            if (irregular) irregularTargets[card] = targetW to targetH
+            else irregularTargets.remove(card)
             val cardParams = card.layoutParams ?: return
-            if (cardParams.width != targetW || cardParams.height != targetH) {
-                originals.putIfAbsent(card, cardParams.width to cardParams.height)
-                // Hide the incoming cover for the single relayout frame. Otherwise the new
-                // normal square cover is painted inside the old irregular card first and
-                // looks cropped/stretched even though the final card is correct.
-                runCatching {
-                    cardParams.javaClass.getField("dimensionRatio").apply { isAccessible = true }
-                        .set(cardParams, "$targetW:$targetH")
+            val originalLayout = originals.getOrPut(card) {
+                captureCardLayout(cardParams.width, cardParams.height, cardParams)
+            }
+            if (applyCardAspectLayout(
+                    params = cardParams,
+                    original = originalLayout,
+                    currentWidth = cardParams.width,
+                    currentHeight = cardParams.height,
+                    targetW = targetW,
+                    targetH = targetH,
+                    irregular = irregular,
+                ) { w, h ->
+                    cardParams.width = w
+                    cardParams.height = h
                 }
-                cardParams.width = targetW
-                cardParams.height = targetH
+            ) {
                 card.layoutParams = cardParams
                 syncedSizes.remove(card)
                 MediaRuntime.log("player_artwork: aspect ${width}x$height card=${targetW}x$targetH")
@@ -206,6 +400,20 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
             // track syncedSizes so delayed owner readiness or post-transition passes still sync once.
             val owner = owners[card]?.get()
             val targetSize = targetW to targetH
+            // The host re-applies its square slot size on its own relayouts (quality badge,
+            // play/pause end); syncedSizes would otherwise keep us from ever telling it again.
+            val hostTarget = owner?.let { runCatching { hostTargetField?.get(it) as? android.util.Size }.getOrNull() }
+            if (hostTarget != null && hostTargetDrifted(hostTarget.width, hostTarget.height, syncedSizes[card], targetSize)) {
+                val now = SystemClock.uptimeMillis()
+                if (now - (lastResync[card] ?: 0L) >= 1000L) {
+                    lastResync[card] = now
+                    syncedSizes.remove(card)
+                    MediaRuntime.log(
+                        "artwork_align: host target drifted to ${hostTarget.width}x${hostTarget.height} " +
+                            "(card target ${targetW}x$targetH), re-sync",
+                    )
+                }
+            }
             if (shouldResizeHost(hostAutoMixActive, hostTransitionActive) &&
                 owner != null &&
                 resizeMethod != null &&
@@ -230,6 +438,12 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
             }
             // The square slot's own fill is what produces the colour band beside a portrait cover.
             if (container.background != null) runCatching { container.background = null }
+            // Host play/pause shrink leaves a stale card translationX
+            // (observed -53.4 at scale 0.85) that shifts the narrowed
+            // irregular card after pressing play. Clear it when no size
+            // animation is running (deferred path above handles animating).
+            if (card.translationX != 0f) card.translationX = 0f
+            if (card.translationY != 0f) card.translationY = 0f
         }
 
         fun applyAspect(root: View) {
@@ -289,7 +503,7 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
                 nativeSize(card); return
             }
             val params = card.layoutParams ?: return
-            originals.putIfAbsent(card, params.width to params.height)
+            originals.putIfAbsent(card, captureCardLayout(params.width, params.height, params))
             if (decidePrepareLayout(params.width, params.height) == PrepareLayoutAction.EXPAND_TO_MATCH_PARENT) {
                 // Preserve G0.P's absolute play/pause scale. Match the native artwork slot,
                 // including its density, before shared elements are captured.
@@ -337,12 +551,120 @@ internal class PlayerArtworkRecovery(private val build: TargetBuild) {
             scope.onClose {
                 watches.values.forEach { runCatching { it.close() } }
                 watches.clear()
+                aligners.values.forEach { runCatching { it.detach() } }
+                aligners.clear(); irregularTargets.clear(); lastResync.clear()
+                pendingRetries.forEach { (view, retry) -> runCatching { view.removeCallbacks(retry) } }
+                pendingRetries.clear()
                 originals.keys.toList().forEach(::nativeSize)
                 originals.clear(); owners.clear(); syncedSizes.clear()
             }
             scope.activate()
             return TargetCapabilityInstall.Active("Native artwork slot measurement restored")
         } catch (error: Throwable) { scope.close(); throw error }
+    }
+
+    /**
+     * Derives the artwork ImageView's frame from the card inside the host's own layout pass.
+     * The card listener runs after the card's onLayout placed its children, so the corrected
+     * frame is what gets drawn in that same frame: no per-frame override, no fight with the
+     * host's scale/translation animation (those are render properties on the card).
+     */
+    private class ArtworkImageAligner(
+        val card: View,
+        val image: ImageView,
+        private val target: () -> Pair<Int, Int>?,
+        private val enabled: () -> Boolean,
+        private val describe: () -> String,
+    ) {
+        private var aligning = false
+        private var postedFix = false
+        private var detached = false
+        private var lastSignature: String? = null
+        private var corrections = 0
+        private var lastLogAt = 0L
+        private val cardListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> align("card-layout") }
+        private val imageListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            // A child-only relayout is followed by the card's own layout in the same pass when it
+            // came from requestLayout; a direct image.layout() by the host is caught on next loop.
+            if (!detached && !postedFix && frame() != null) {
+                postedFix = true
+                card.post {
+                    postedFix = false
+                    if (detached || !enabled()) return@post
+                    align("image-layout")
+                }
+            }
+        }
+
+        fun attach() {
+            detached = false
+            MediaRuntime.log("artwork_align: watching card ${card.width}x${card.height} target=${target()?.let { "${it.first}x${it.second}" }}")
+            card.addOnLayoutChangeListener(cardListener)
+            image.addOnLayoutChangeListener(imageListener)
+            align("attach")
+        }
+
+        fun detach() {
+            detached = true
+            card.removeOnLayoutChangeListener(cardListener)
+            image.removeOnLayoutChangeListener(imageListener)
+        }
+
+        private fun frame(): IntArray? {
+            if (detached || image.parent !== card) return null
+            return alignedImageFrame(
+                card.width, card.height,
+                card.paddingLeft, card.paddingTop, card.paddingRight, card.paddingBottom,
+                target(),
+                image.left, image.top, image.right, image.bottom,
+            )
+        }
+
+        fun align(reason: String) {
+            if (detached || aligning || !enabled()) return
+            val fix = frame() ?: return
+            aligning = true
+            try {
+                val before = "${image.width}x${image.height}@${image.left},${image.top}"
+                val params = image.layoutParams
+                val paramsText = params?.let { "${sizeText(it.width)}x${sizeText(it.height)}" } ?: "null"
+                val matrixTx = runCatching { FloatArray(9).also { image.imageMatrix.getValues(it) }[2] }.getOrDefault(Float.NaN)
+                image.layout(fix[0], fix[1], fix[2], fix[3])
+                corrections++
+                val signature = "$before|$paramsText|${card.width}x${card.height}"
+                val now = SystemClock.uptimeMillis()
+                if (signature != lastSignature || now - lastLogAt >= 5000L) {
+                    lastSignature = signature
+                    lastLogAt = now
+                    MediaRuntime.log(
+                        "artwork_align: $reason image $before -> ${fix[2] - fix[0]}x${fix[3] - fix[1]}@${fix[0]},${fix[1]} " +
+                            "params=$paramsText txBefore=$matrixTx card=${card.width}x${card.height} " +
+                            "scale=${card.scaleX} transX=${card.translationX} n=$corrections ${describe()}",
+                    )
+                }
+                // Let the next measure produce the same frame instead of us re-pinning it.
+                if (params != null && (params.width != ViewGroup.LayoutParams.MATCH_PARENT ||
+                        params.height != ViewGroup.LayoutParams.MATCH_PARENT)) {
+                    card.post {
+                        if (detached || !enabled()) return@post
+                        val p = image.layoutParams ?: return@post
+                        if (p.width != ViewGroup.LayoutParams.MATCH_PARENT || p.height != ViewGroup.LayoutParams.MATCH_PARENT) {
+                            p.width = ViewGroup.LayoutParams.MATCH_PARENT
+                            p.height = ViewGroup.LayoutParams.MATCH_PARENT
+                            image.layoutParams = p
+                        }
+                    }
+                }
+            } finally {
+                aligning = false
+            }
+        }
+
+        private fun sizeText(v: Int) = when (v) {
+            ViewGroup.LayoutParams.MATCH_PARENT -> "MATCH"
+            ViewGroup.LayoutParams.WRAP_CONTENT -> "WRAP"
+            else -> v.toString()
+        }
     }
 
     private class ArtworkAspectWatch(

@@ -40,6 +40,18 @@ class PlayerArtworkRecoveryTest {
         assertEquals(1, hops)
     }
 
+    @Test fun `artwork sync defers only while host size animation runs`() {
+        assertFalse(PlayerArtworkRecovery.shouldDeferArtworkSync(false))
+        assertTrue(PlayerArtworkRecovery.shouldDeferArtworkSync(true))
+    }
+
+
+    @Test fun `placeholder cover fits ratio inside square box`() {
+        assertEquals(888 to 1272, PlayerArtworkRecovery.fitRatioInSquare(1272, 1272f / 1821f))
+        assertEquals(1272 to 1272, PlayerArtworkRecovery.fitRatioInSquare(1272, 1f))
+        assertEquals(1272 to 954, PlayerArtworkRecovery.fitRatioInSquare(1272, 4f / 3f))
+    }
+
     @Test fun `host resize is skipped only during an active AutoMix transition`() {
         assertTrue(PlayerArtworkRecovery.shouldResizeHost(hostAutoMixActive = false, transitionActive = false))
         assertTrue(PlayerArtworkRecovery.shouldResizeHost(hostAutoMixActive = false, transitionActive = true))
@@ -107,6 +119,132 @@ class PlayerArtworkRecoveryTest {
         assertEquals("android.util.Size", targetSize.getString("type"))
         assertEquals("android.util.Size", staticBaseline.getString("type"))
         assertEquals("android.view.View", methods.getJSONObject("player-fragment-view").getString("returns"))
+    }
+
+    @Test fun `image laid out at the square slot inside an irregular card is pulled back to the card box`() {
+        // 2026-12-29 19:56:31.086: card=955x1272, image=1272x1272 at 0,0 (FIT_CENTER tx≈158).
+        val fix = PlayerArtworkRecovery.alignedImageFrame(955, 1272, 0, 0, 0, 0, 955 to 1272, 0, 0, 1272, 1272)
+        assertTrue(fix != null)
+        assertEquals(listOf(0, 0, 955, 1272), fix!!.toList())
+    }
+
+    @Test fun `image shifted by a left offset inside the card is realigned and padding is respected`() {
+        val shifted = PlayerArtworkRecovery.alignedImageFrame(954, 1272, 0, 0, 0, 0, 954 to 1272, 159, 0, 1113, 1272)
+        assertEquals(listOf(0, 0, 954, 1272), shifted!!.toList())
+        val padded = PlayerArtworkRecovery.alignedImageFrame(954, 1272, 4, 6, 4, 6, 954 to 1272, 0, 0, 954, 1272)
+        assertEquals(listOf(4, 6, 950, 1266), padded!!.toList())
+    }
+
+    @Test fun `aligned image, square covers and host-owned card sizes are left alone`() {
+        assertEquals(null, PlayerArtworkRecovery.alignedImageFrame(955, 1272, 0, 0, 0, 0, 955 to 1272, 0, 0, 955, 1272))
+        // No irregular target recorded (normal square cover / video): host owns the children.
+        assertEquals(null, PlayerArtworkRecovery.alignedImageFrame(1272, 1272, 0, 0, 0, 0, null, 0, 0, 1272, 1272))
+        // Card not (yet) at the plugin target, e.g. mid shape transition: do not touch.
+        assertEquals(null, PlayerArtworkRecovery.alignedImageFrame(1272, 1272, 0, 0, 0, 0, 955 to 1272, 0, 0, 1272, 1272))
+        assertEquals(null, PlayerArtworkRecovery.alignedImageFrame(0, 0, 0, 0, 0, 0, 955 to 1272, 0, 0, 0, 0))
+    }
+
+    @Test fun `host target drift triggers a re-sync only after the plugin synced that target`() {
+        val target = 955 to 1272
+        assertTrue(PlayerArtworkRecovery.hostTargetDrifted(1272, 1272, target, target))
+        assertFalse(PlayerArtworkRecovery.hostTargetDrifted(955, 1272, target, target))
+        assertFalse(PlayerArtworkRecovery.hostTargetDrifted(1272, 1272, null, target))
+        assertFalse(PlayerArtworkRecovery.hostTargetDrifted(1272, 1272, 1272 to 1272, target))
+        assertFalse(PlayerArtworkRecovery.hostTargetDrifted(0, 0, target, target))
+    }
+
+    private class FakeConstraintParams(var width: Int, var height: Int, @JvmField var dimensionRatio: String?)
+    private class PlainParams(var width: Int, var height: Int)
+
+    @Test fun `switching from irregular cover back to square restores dimensionRatio`() {
+        val params = FakeConstraintParams(1272, 1272, "1:1")
+        val original = PlayerArtworkRecovery.captureCardLayout(params.width, params.height, params)
+
+        assertTrue(
+            PlayerArtworkRecovery.applyCardAspectLayout(
+                params = params,
+                original = original,
+                currentWidth = params.width,
+                currentHeight = params.height,
+                targetW = 955,
+                targetH = 1272,
+                irregular = true,
+            ) { w, h -> params.width = w; params.height = h },
+        )
+        assertEquals(955, params.width)
+        assertEquals(1272, params.height)
+        assertEquals(null, params.dimensionRatio)
+
+        assertTrue(
+            PlayerArtworkRecovery.applyCardAspectLayout(
+                params = params,
+                original = original,
+                currentWidth = params.width,
+                currentHeight = params.height,
+                targetW = 1272,
+                targetH = 1272,
+                irregular = false,
+            ) { w, h -> params.width = w; params.height = h },
+        )
+        assertEquals(1272, params.width)
+        assertEquals(1272, params.height)
+        assertEquals("1:1", params.dimensionRatio)
+
+        assertFalse(
+            PlayerArtworkRecovery.applyCardAspectLayout(
+                params = params,
+                original = original,
+                currentWidth = params.width,
+                currentHeight = params.height,
+                targetW = 1272,
+                targetH = 1272,
+                irregular = false,
+            ) { w, h -> params.width = w; params.height = h },
+        )
+    }
+
+    @Test fun `restoreNativeCardLayout restores original size and dimensionRatio even when size already matches`() {
+        val params = FakeConstraintParams(1272, 1272, "1:1")
+        val original = PlayerArtworkRecovery.captureCardLayout(params.width, params.height, params)
+
+        params.width = 955
+        params.height = 1272
+        params.dimensionRatio = null
+        assertTrue(
+            PlayerArtworkRecovery.restoreNativeCardLayout(params, original, params.width, params.height) { w, h ->
+                params.width = w; params.height = h
+            },
+        )
+        assertEquals(1272, params.width)
+        assertEquals(1272, params.height)
+        assertEquals("1:1", params.dimensionRatio)
+
+        // 宽高已等于原值但约束比例仍被清空时，必须依然恢复 "1:1" 并返回 true。
+        params.dimensionRatio = null
+        assertTrue(
+            PlayerArtworkRecovery.restoreNativeCardLayout(params, original, params.width, params.height) { w, h ->
+                params.width = w; params.height = h
+            },
+        )
+        assertEquals("1:1", params.dimensionRatio)
+    }
+
+    @Test fun `card layout helpers ignore missing dimensionRatio field safely`() {
+        val params = PlainParams(1272, 1272)
+        val original = PlayerArtworkRecovery.captureCardLayout(params.width, params.height, params)
+        assertFalse(original.hasDimensionRatio)
+        assertTrue(
+            PlayerArtworkRecovery.applyCardAspectLayout(
+                params, original, params.width, params.height, 955, 1272, irregular = true,
+            ) { w, h -> params.width = w; params.height = h },
+        )
+        assertEquals(955, params.width)
+        assertTrue(
+            PlayerArtworkRecovery.restoreNativeCardLayout(params, original, params.width, params.height) { w, h ->
+                params.width = w; params.height = h
+            },
+        )
+        assertEquals(1272, params.width)
     }
 
     private fun JSONArray.strings() = (0 until length()).map(::getString)

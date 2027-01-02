@@ -167,6 +167,14 @@ internal object PluginProfiles {
             "(capability ${MediaDiag.capability ?: "late"})", error, key = "contract|f|$key")
         throw error
     }
+    /** 读取可选字段契约；profile 未声明该键时静默返回 null，不触发错误堆栈日志。 */
+    fun optionalField(key: String): java.lang.reflect.Field? {
+        val fields = runCatching {
+            document.optJSONObject("indexed")?.optJSONObject("fieldContracts")
+        }.getOrNull() ?: return null
+        if (!fields.has(key)) return null
+        return runCatching { field(key) }.getOrNull()
+    }
 }
 internal sealed interface TargetCapabilityInstall {
     val message: String

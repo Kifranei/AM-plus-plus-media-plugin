@@ -17,6 +17,7 @@ import java.util.concurrent.Executors
 internal class MonetIntegration(
     private val runtime: PluginContext,
     private val mode: MonetMode,
+    private val standaloneHost: Boolean = false,
 ) {
     fun install(): TargetCapabilityInstall {
         val profile = MonetProfile.parse(PluginProfiles.document) ?: MonetProfile.fallback
@@ -71,9 +72,10 @@ internal class MonetIntegration(
                 io?.shutdown()
             }
             val seedHex = state.currentSeed()?.let { Integer.toHexString(it) } ?: "none"
-            runtime.log("Monet active: mode=$mode seed=$seedHex", null)
-            MonetDiag.event("capability", "Monet $mode -> ACTIVE (${status.size} note(s): ${status.joinToString("; ").ifEmpty { "none" }})", key = null)
-            TargetCapabilityInstall.Active("Monet active: $mode")
+            val scopeSuffix = if (standaloneHost) "（仅非播放页）" else ""
+            runtime.log("Monet active: mode=$mode standaloneHost=$standaloneHost seed=$seedHex", null)
+            MonetDiag.event("capability", "Monet $mode -> ACTIVE$scopeSuffix (${status.size} note(s): ${status.joinToString("; ").ifEmpty { "none" }})", key = null)
+            TargetCapabilityInstall.Active("Monet active: $mode$scopeSuffix")
         } catch (error: Throwable) {
             MonetDiag.event("capability", "Monet $mode -> FAILED at start; Apple Music keeps native colours", error, key = null)
             io?.shutdown()
