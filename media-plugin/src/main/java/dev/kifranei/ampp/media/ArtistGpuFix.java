@@ -15,19 +15,8 @@ import android.view.TextureView;
 import android.widget.VideoView;
 import android.widget.ImageView;
 import android.graphics.drawable.*;
-import android.graphics.Bitmap;
-import android.graphics.Canvas;
-import android.graphics.Color;
-import android.graphics.Paint;
-import android.graphics.RectF;
 import android.graphics.RenderEffect;
 import android.os.Build;
-import android.graphics.ColorMatrix;
-import android.graphics.ColorMatrixColorFilter;
-import android.graphics.Outline;
-import android.graphics.Rect;
-import android.view.PixelCopy;
-import android.view.ViewOutlineProvider;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.*;
 import java.util.*;
@@ -40,7 +29,9 @@ final class ArtistGpuFix implements Application.ActivityLifecycleCallbacks, Auto
     private final Application app;
     private final Handler main=new Handler(Looper.getMainLooper());
     private WeakReference<Activity> resumed=new WeakReference<>(null);
-    private boolean closed, frozen, frozenIntro;
+    private volatile boolean closed;
+    private boolean frozen;
+    private boolean frozenIntro;
     private long lastScrollMs;
     private ViewTreeObserver.OnScrollChangedListener scrollListener;
     private WeakReference<View> rootRef=new WeakReference<>(null);
@@ -59,6 +50,22 @@ final class ArtistGpuFix implements Application.ActivityLifecycleCallbacks, Auto
     private List<View> cachedMedia;
     private boolean cachedDynamic;
     private View cachedRoot;
+    /** 非目标页跳过日志去重器：状态未变化时不重复刷屏。 */
+    static final class SkipLogDeduper {
+        private String lastKey;
+
+        synchronized boolean shouldLog(String key) {
+            if (key == null || key.isEmpty() || key.equals(lastKey)) return false;
+            lastKey = key;
+            return true;
+        }
+
+        synchronized void reset() {
+            lastKey = null;
+        }
+    }
+
+    private final SkipLogDeduper skipLogDeduper = new SkipLogDeduper();
     private long lastFreezeLogMs;
     private long lastGateFailMs;
     private int attachedHash;
@@ -81,10 +88,10 @@ final class ArtistGpuFix implements Application.ActivityLifecycleCallbacks, Auto
         f.scrollFixEnabled=scrollFix;
         instance=f;
         a.registerActivityLifecycleCallbacks(f);
-        // 1.4.2.12: plugin often loads after the host Activity already resumed, so
+        // The plugin often loads after the host Activity already resumed, so
         // onActivityResumed never fires for it and the touch proxy was never
-        // installed (1.4.2.11 session: 0 freeze, 0 baseline). Attach immediately to
-        // the currently resumed Activity if one exists.
+        // installed (seen in earlier sessions with 0 freeze / 0 baseline). Attach
+        // immediately to the currently resumed Activity if one exists.
         Activity cur=currentActivity();
         if(cur!=null){
             f.resumed=new WeakReference<>(cur);
@@ -98,10 +105,14 @@ final class ArtistGpuFix implements Application.ActivityLifecycleCallbacks, Auto
     }
     public void close(){
         closed=true;
+        skipLogDeduper.reset();
         unfreeze();
         main.removeCallbacks(restore);
         detach();
         app.unregisterActivityLifecycleCallbacks(this);
+        synchronized (ArtistGpuFix.class) {
+            if (instance == this) instance = null;
+        }
     }
     public void onActivityResumed(Activity a){
         resumed=new WeakReference<>(a);
@@ -212,7 +223,7 @@ final class ArtistGpuFix implements Application.ActivityLifecycleCallbacks, Auto
         savedVisibility.clear();
         blurOffCount=0;
         hiddenCount=0;
-        // 1.4.2.10: log showed freeze/unfreeze cycling ~1/s while scrolling; each cycle
+        // Logs showed freeze/unfreeze cycling ~1/s while scrolling; each cycle
         // re-walked the tree (depth14 + media depth30), toggled layers and wrote a log
         // line -- that churn itself costs frames, esp. on static pages. Cache the view
         // set per root, skip the deep media walk on static pages (blur_target present),
@@ -221,7 +232,7 @@ final class ArtistGpuFix implements Application.ActivityLifecycleCallbacks, Auto
         List<View> media;
         boolean dynamic;
         int hw=0;
-        // 1.4.2.11: 1.4.2.10 cache was keyed only by DecorView and only checked
+        // An earlier cache was keyed only by DecorView and only checked
         // isAttachedToWindow. DecorView and the mini/bottom blur bars survive page
         // navigation and Compose recycles header views, so a static page's view set
         // (dyn=0, hw=2) was reused on dynamic pages -- and vice versa -- freezing
@@ -233,7 +244,7 @@ final class ArtistGpuFix implements Application.ActivityLifecycleCallbacks, Auto
         // dynamic detection is re-evaluated for the page actually on screen.
         out=new ArrayList<>();
         walk(root,0,out);
-        // 1.4.2.12: only freeze on artist-like pages (fullscreen blur_target or
+        // Only freeze on artist-like pages (fullscreen blur_target or
         // fullscreen gradients). Global freeze on home/player/landscape caused
         // needless layer churn (116 freezes across non-artist pages in log).
         boolean artistLike=false;
@@ -248,7 +259,7 @@ final class ArtistGpuFix implements Application.ActivityLifecycleCallbacks, Auto
                 break;
             }
         }
-        // 1.4.2.33: landscape player also has fullscreen blur_target/gradients
+        // Landscape player also has fullscreen blur_target/gradients
         // plus drawer_blur/top_nav_blur but no bottom_nav_blur; the artist gate
         // false-fired there on queue/lyrics scroll (blurOff=3 hid=1), hiding
         // gradients and switching blur controllers off in the player, which
@@ -267,9 +278,12 @@ final class ArtistGpuFix implements Application.ActivityLifecycleCallbacks, Auto
         if(!artistLike||!hasBottomNavGate){
             frozen=false;
             lastGateFailMs=SystemClock.uptimeMillis();
-            if(artistLike) FileLogger.INSTANCE.log("ARTISTGPU","fix freeze skip player-like no bottom_nav layers="+out.size());
+            if(artistLike && skipLogDeduper.shouldLog("player-like:"+out.size())) {
+                FileLogger.INSTANCE.log("ARTISTGPU","fix freeze skip player-like no bottom_nav layers="+out.size());
+            }
             return;
         }
+        skipLogDeduper.reset();
         boolean hasBlurTarget=false,hasGradients=false,hasBottomNav=false,hasMini=false,hasTopNav=false;
         for(View v:out){
             try{
@@ -312,7 +326,7 @@ final class ArtistGpuFix implements Application.ActivityLifecycleCallbacks, Auto
             cachedFingerprint=fp;
             cachedAtMs=now0;
         }
-        // 1.4.2.16: pausing the dynamic-cover player on scroll and play() on
+        // Pausing the dynamic-cover player on scroll and play() on
         // unfreeze restarts/rebuffers it (visible restart stutter). Keep it playing.
         if(!dynamic) pauseMedia(media);
         else pausedMedia.clear();
@@ -323,18 +337,18 @@ final class ArtistGpuFix implements Application.ActivityLifecycleCallbacks, Auto
                 // made static-cover artist pages slower. Only small blur bars get a HW layer,
                 // and the original layer type is always restored on unfreeze.
                 boolean fullscreen=v.getWidth()>=root.getWidth()*0.9f&&v.getHeight()>=root.getHeight()*0.5f;
-                // Dynamic header was smoother in 1.4.2.5 with fullscreen HW cache, static worse;
+                // Dynamic header was smoother earlier with fullscreen HW cache, static worse;
                 // dynamic now inferred (no blur_target) since Compose exposes no video view.
                 String vid="";
                 try{
                     vid=v.getId()==View.NO_ID?"":v.getResources().getResourceEntryName(v.getId());
                 } catch(Throwable ignored){
                 }
-                // 1.4.2.18: .17 log (dynamic artist, media=1) sat at ~25fps/41ms per
+                // Earlier logs (dynamic artist, media=1) sat at ~25fps/41ms per
                 // frame for whole scrolls. Root suspects, verified in 1635 dex:
                 // BlurView has NO setBlurEnabled (obfuscated; only a controller field),
-                // so callBlur() never did anything, and .17 HW-cached the fullscreen
-                // BlurTarget -- the container holding the whole page -- forcing a
+                // so callBlur() never did anything, and HW-caching the fullscreen
+                // BlurTarget -- the container holding the whole page -- forced a
                 // 1440x3168 offscreen redraw every video/scroll frame. Now: never
                 // HW-cache fullscreen, skip BlurTarget entirely, switch the BlurView
                 // controller off via its sole boolean setter (setBlurEnabled /
@@ -394,6 +408,7 @@ final class ArtistGpuFix implements Application.ActivityLifecycleCallbacks, Auto
         return h;
     }
     private void clearCache(){
+        skipLogDeduper.reset();
         cachedRoot=null;
         cachedViews=null;
         cachedMedia=null;
@@ -505,7 +520,7 @@ final class ArtistGpuFix implements Application.ActivityLifecycleCallbacks, Auto
     // eightbitlab BlurView (1635): fields a=controller,b=overlayColor,c=final
     // boolean. Verified in host dex: controller field type is an INTERFACE
     // (db2) whose sole boolean method b(Z) returns that interface; impls
-    // (koh/yfg) declare b(Z)Ldb2;. 1.4.2.18 searched the impl class for a
+    // (koh/yfg) declare b(Z)Ldb2;. An earlier build searched the impl class for a
     // setter returning the impl class, found none (log blurOff=0), so blur
     // was never switched off. Match on the field type instead and invoke
     // the interface method. Fail-open.

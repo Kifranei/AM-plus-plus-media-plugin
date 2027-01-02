@@ -32,6 +32,30 @@ internal object CardSharingDexResolver {
 
     private val loadLock = Any()
     @Volatile private var nativeReady = false
+    @Volatile private var isolatedRunnerClass: Class<*>? = null
+    @Volatile private var lastUnavailableReason: String? = null
+
+    /** 判断 DexKitBridge 所在 ClassLoader 与插件自身是否不同。 */
+    internal fun isCrossClassLoader(bridgeLoader: ClassLoader?, selfLoader: ClassLoader?): Boolean =
+        bridgeLoader != null && selfLoader != null && bridgeLoader !== selfLoader
+
+    /** 从插件 ClassLoader 解析当前 code.jar 的本地文件路径，供 DelegateLastClassLoader 隔离加载使用。 */
+    internal fun pluginCodeJarPath(loader: ClassLoader?): String? {
+        if (loader == null) return null
+        loader.getResource("classes.dex")?.let { resource ->
+            runCatching {
+                val connection = resource.openConnection() as? JarURLConnection ?: return@runCatching null
+                val file = File(connection.jarFileURL.toURI())
+                file.takeIf { it.isFile }?.path
+            }.getOrNull()?.let { return it }
+        }
+        val candidates = Regex("""zip file "([^"]+)"""")
+            .findAll(loader.toString())
+            .map { it.groupValues[1] }
+            .filter { (it.endsWith(".jar") || it.endsWith(".zip")) && File(it).isFile }
+            .toList()
+        return candidates.firstOrNull { !it.contains("dev.amenhancer.module") } ?: candidates.firstOrNull()
+    }
 
     data class Symbols(
         val observerClass: String,
@@ -132,15 +156,12 @@ internal object CardSharingDexResolver {
         if (prefs.getString("verified", null) == versionKey) return
         Thread({
             try {
-                val outcome = openBridgeOrNull(application, loader)?.use { bridge ->
-                    val constructed = classesConstructedBy(bridge, progressName)
-                    if (profile.observerClass in constructed) "ok" else {
-                        val hit = discoverObserver(bridge, loader, progressName, resultName)
-                        if (hit is Discover.Unique) "mismatch:${hit.name}" else "mismatch-unresolved:$hit"
-                    }
-                }
+                val outcome = runAdvisoryCheck(application, loader, progressName, resultName, profile.observerClass)
                 when {
-                    outcome == null -> MediaRuntime.log("$LOG advisory structural check skipped (DexKit unavailable); profile observer kept")
+                    outcome == null -> {
+                        val reason = lastUnavailableReason?.let { ": $it" }.orEmpty()
+                        MediaRuntime.log("$LOG advisory structural check skipped (DexKit unavailable$reason); profile observer kept")
+                    }
                     outcome == "ok" -> {
                         prefs.edit().putString("verified", versionKey).apply()
                         MediaRuntime.log("$LOG advisory structural check passed for ${profile.observerClass}")
@@ -161,10 +182,45 @@ internal object CardSharingDexResolver {
         }, "AM++ card_sharing structure check").apply { isDaemon = true }.start()
     }
 
-    private fun openBridgeOrNull(application: Application, loader: ClassLoader): DexKitBridge? {
-        if (!ensureNative(application)) return null
+    private fun runAdvisoryCheck(
+        application: Application,
+        loader: ClassLoader,
+        progressName: String,
+        resultName: String,
+        profileObserver: String,
+    ): String? {
+        val bridge = openBridgeOrNull(application, loader, advisory = true)
+        if (bridge != null) {
+            return runCatching {
+                bridge.use {
+                    val constructed = classesConstructedBy(it, progressName)
+                    if (profileObserver in constructed) "ok" else {
+                        val hit = discoverObserver(it, loader, progressName, resultName)
+                        if (hit is Discover.Unique) "mismatch:${hit.name}" else "mismatch-unresolved:$hit"
+                    }
+                }
+            }.onFailure { lastUnavailableReason = it.message ?: it.javaClass.simpleName }.getOrNull()
+        }
+        return runIsolatedCheck(application, loader, progressName, resultName, profileObserver)
+    }
+
+    private fun openBridgeOrNull(
+        application: Application,
+        loader: ClassLoader,
+        advisory: Boolean = false,
+    ): DexKitBridge? {
+        val crossLoader = isCrossClassLoader(
+            DexKitBridge::class.java.classLoader,
+            CardSharingDexResolver::class.java.classLoader,
+        )
+        if (!crossLoader && !ensureNative(application)) return null
         return runCatching { openBridge(application, loader) }
-            .onFailure { MediaRuntime.log("$LOG DexKit bridge unavailable (native/loader mismatch?)", it) }
+            .onFailure { error ->
+                lastUnavailableReason = error.message ?: error.javaClass.simpleName
+                if (!advisory && !crossLoader) {
+                    MediaRuntime.log("$LOG DexKit bridge unavailable (native/loader mismatch?)", error)
+                }
+            }
             .getOrNull()
     }
 
@@ -251,8 +307,19 @@ internal object CardSharingDexResolver {
         progressName: String,
         resultName: String,
     ): Discover {
-        if (!ensureNative(application)) throw IllegalStateException("libdexkit unavailable")
-        return openBridge(application, loader).use { discoverObserver(it, loader, progressName, resultName) }
+        openBridgeOrNull(application, loader, advisory = true)?.use {
+            return discoverObserver(it, loader, progressName, resultName)
+        }
+        val isolated = runIsolatedCheck(application, loader, progressName, resultName, profileObserver = null)
+            ?: throw IllegalStateException("libdexkit unavailable: ${lastUnavailableReason ?: "unknown"}")
+        return when {
+            isolated.startsWith("unique:") -> Discover.Unique(isolated.removePrefix("unique:"))
+            isolated.startsWith("ambiguous:") -> Discover.Ambiguous(
+                isolated.removePrefix("ambiguous:").split(",").filter { it.isNotBlank() },
+            )
+            isolated == "none" -> Discover.None
+            else -> throw IllegalStateException("unexpected isolated DexKit result: $isolated")
+        }
     }
 
     private fun discoverObserver(
@@ -363,6 +430,13 @@ internal object CardSharingDexResolver {
         if (nativeReady) return true
         synchronized(loadLock) {
             if (nativeReady) return true
+            val bridgeLoader = DexKitBridge::class.java.classLoader
+            val selfLoader = CardSharingDexResolver::class.java.classLoader
+            if (isCrossClassLoader(bridgeLoader, selfLoader)) {
+                // 跨 ClassLoader 环境下禁止在插件 ClassLoader 调用 System.load，避免锁死路径或使用被 API 37 封禁的 Runtime 私有 API。
+                lastUnavailableReason = "cross-classloader"
+                return false
+            }
             val failures = ArrayList<String>()
             if (runCatching { System.loadLibrary(DEXKIT_SONAME) }.isSuccess) {
                 nativeReady = true
@@ -377,32 +451,106 @@ internal object CardSharingDexResolver {
                         MediaRuntime.log("$LOG loaded $DEXKIT_FILE from $packed")
                         return true
                     }
-                    val extracted = runCatching {
-                        extractAndLoad(application, apk, abi)
-                    }.onFailure { failures += "extract $abi: ${it.message}" }.getOrDefault(false)
-                    if (extracted) {
+                    val extracted = runCatching { extractNative(application, apk, abi) }
+                        .onFailure { failures += "extract $abi: ${it.message}" }
+                        .getOrNull()
+                    if (extracted != null && runCatching { System.load(extracted.absolutePath) }.isSuccess) {
                         nativeReady = true
+                        MediaRuntime.log("$LOG extracted lib/$abi/$DEXKIT_FILE → ${extracted.absolutePath}")
                         return true
                     }
                 }
             }
-            MediaRuntime.log("$LOG libdexkit.so unavailable: ${failures.joinToString("; ")}")
+            lastUnavailableReason = failures.joinToString("; ")
+            MediaRuntime.log("$LOG libdexkit.so unavailable: $lastUnavailableReason")
             return false
         }
     }
 
-    private fun extractAndLoad(application: Application, apkPath: String, abi: String): Boolean {
+    private fun runIsolatedCheck(
+        application: Application,
+        hostLoader: ClassLoader,
+        progressName: String,
+        resultName: String,
+        profileObserver: String?,
+    ): String? {
+        val selfLoader = CardSharingDexResolver::class.java.classLoader ?: return null
+        val codeJar = pluginCodeJarPath(selfLoader) ?: run {
+            lastUnavailableReason = "plugin code.jar path unavailable"
+            return null
+        }
+        val soFile = firstExtractedNative(application) ?: run {
+            lastUnavailableReason = "libdexkit.so extract unavailable"
+            return null
+        }
+        val apks = hostApkPaths(application).toTypedArray()
+        return synchronized(loadLock) {
+            runCatching {
+                val runnerClass = isolatedRunnerClass ?: run {
+                    // DelegateLastClassLoader 优先加载 code.jar 内自带的 DexKitBridge 与 IsolatedDexKitRunner，
+                    // 确保 System.load 与 nativeInitDexKit 位于同一 ClassLoader，零隐藏 API 依赖。
+                    val isolated = dalvik.system.DelegateLastClassLoader(codeJar, selfLoader)
+                    isolated.loadClass(IsolatedDexKitRunner::class.java.name).also {
+                        isolatedRunnerClass = it
+                    }
+                }
+                val method = runnerClass.getMethod(
+                    "runCheck",
+                    String::class.java,
+                    Array<String>::class.java,
+                    ClassLoader::class.java,
+                    String::class.java,
+                    String::class.java,
+                    String::class.java,
+                )
+                val outcome = method.invoke(
+                    null,
+                    soFile.absolutePath,
+                    apks,
+                    hostLoader,
+                    progressName,
+                    resultName,
+                    profileObserver,
+                ) as? String
+                if (outcome != null) {
+                    MediaRuntime.log("$LOG DexKit isolated check executed via DelegateLastClassLoader")
+                }
+                outcome
+            }.onFailure { error ->
+                val cause = (error as? java.lang.reflect.InvocationTargetException)?.cause ?: error
+                lastUnavailableReason = "isolated: ${cause.message ?: cause.javaClass.simpleName}"
+            }.getOrNull()
+        }
+    }
+
+    private fun firstExtractedNative(application: Application): File? {
+        for (apk in moduleApkPaths(application)) {
+            for (abi in Build.SUPPORTED_ABIS) {
+                val file = runCatching { extractNative(application, apk, abi) }.getOrNull()
+                if (file != null) return file
+            }
+        }
+        return null
+    }
+
+    private fun extractNative(application: Application, apkPath: String, abi: String): File? {
         val entry = "lib/$abi/$DEXKIT_FILE"
         ZipFile(apkPath).use { zip ->
-            val source = zip.getEntry(entry) ?: return false
+            val source = zip.getEntry(entry) ?: return null
             val dir = File(application.codeCacheDir, EXTRACT_DIR).also { it.mkdirs() }
             val target = File(dir, "$abi-$DEXKIT_FILE")
+            if (target.isFile && source.size > 0 && target.length() == source.size) {
+                return target
+            }
+            if (target.exists()) {
+                target.setWritable(true)
+                target.delete()
+            }
             zip.getInputStream(source).use { input ->
                 target.outputStream().use { output -> input.copyTo(output) }
             }
-            System.load(target.absolutePath)
-            MediaRuntime.log("$LOG extracted $entry → ${target.absolutePath}")
-            return true
+            target.setReadOnly()
+            return target
         }
     }
 
@@ -414,6 +562,113 @@ internal object CardSharingDexResolver {
         }
         if (fromPm.isNotEmpty()) return fromPm.distinct()
         return runCatching { PluginContextPaths.moduleApksFromSdkLoader() }.getOrDefault(emptyList())
+    }
+}
+
+/**
+ * 仅依赖 BootClassLoader/JDK 参数签名的隔离 DexKit 执行器。
+ * 被 DelegateLastClassLoader 从插件 code.jar 独立加载后，System.load 与 DexKitBridge 处于同一 ClassLoader。
+ */
+object IsolatedDexKitRunner {
+    @Volatile private var loadedSo: String? = null
+
+    @JvmStatic
+    fun runCheck(
+        soPath: String,
+        apkPaths: Array<String>,
+        hostLoader: ClassLoader,
+        progressName: String,
+        resultName: String,
+        profileObserver: String?,
+    ): String {
+        synchronized(this) {
+            if (loadedSo != soPath) {
+                System.load(soPath)
+                loadedSo = soPath
+            }
+        }
+        val bridge = openBridge(apkPaths, hostLoader)
+        bridge.use {
+            if (profileObserver != null) {
+                val constructed = classesConstructedBy(it, progressName)
+                if (profileObserver in constructed) return "ok"
+                val hit = discover(it, hostLoader, progressName, resultName)
+                return if (hit.startsWith("unique:")) "mismatch:${hit.removePrefix("unique:")}"
+                else "mismatch-unresolved:$hit"
+            }
+            return discover(it, hostLoader, progressName, resultName)
+        }
+    }
+
+    private fun openBridge(apkPaths: Array<String>, hostLoader: ClassLoader): DexKitBridge {
+        runCatching { DexKitBridge.create(hostLoader, true) }.getOrNull()?.let { return it }
+        var last: Throwable? = null
+        for (apk in apkPaths) {
+            try {
+                return DexKitBridge.create(apk)
+            } catch (error: Throwable) {
+                last = error
+            }
+        }
+        throw last ?: IllegalStateException("no host APK for isolated DexKit")
+    }
+
+    private fun discover(
+        bridge: DexKitBridge,
+        loader: ClassLoader,
+        progressName: String,
+        resultName: String,
+    ): String {
+        val constructed = classesConstructedBy(bridge, progressName)
+        val withOnChanged = constructed.filter { name ->
+            hasOnChanged(bridge, name) || runCatching {
+                loader.loadClass(name).getDeclaredMethod("onChanged", Any::class.java)
+            }.isSuccess
+        }.distinct()
+        val withResult = withOnChanged.filter { observerUsesResult(bridge, it, resultName) }
+        val confirmed = if (withResult.isNotEmpty()) withResult else withOnChanged
+        return when (confirmed.size) {
+            0 -> "none"
+            1 -> "unique:${confirmed[0]}"
+            else -> "ambiguous:${confirmed.joinToString(",")}"
+        }
+    }
+
+    private fun classesConstructedBy(bridge: DexKitBridge, progressName: String): Set<String> {
+        val methods = bridge.findMethod {
+            matcher {
+                name("<init>")
+                addCaller { declaredClass(progressName) }
+            }
+        }
+        return methods.map { it.className }.filter {
+            it != progressName && !it.startsWith("java.") && !it.startsWith("android.") &&
+                !it.startsWith("androidx.lifecycle.MutableLiveData")
+        }.toSet()
+    }
+
+    private fun hasOnChanged(bridge: DexKitBridge, className: String): Boolean =
+        bridge.findMethod {
+            matcher {
+                declaredClass(className)
+                name("onChanged")
+                paramCount(1)
+            }
+        }.isNotEmpty()
+
+    private fun observerUsesResult(bridge: DexKitBridge, observerName: String, resultName: String): Boolean {
+        if (bridge.findMethod {
+                matcher {
+                    declaredClass(observerName)
+                    addInvoke { declaredClass(resultName) }
+                }
+            }.isNotEmpty()
+        ) return true
+        val data = bridge.getClassData(observerName) ?: return false
+        return data.methods.any { method ->
+            method.usingFields.any { it.field.typeName == resultName } ||
+                method.invokes.any { it.className == resultName }
+        }
     }
 }
 
