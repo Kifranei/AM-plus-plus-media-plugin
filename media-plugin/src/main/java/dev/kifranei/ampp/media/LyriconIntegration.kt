@@ -33,14 +33,18 @@ internal class LyriconIntegration(
     private var session: Any? = null
     @Volatile private var running = false
     private val state: LyriconSongState = LyriconSongState { song ->
-        provider?.player?.setDisplayTranslation(song?.lyrics.orEmpty().any { !it.translation.isNullOrBlank() })
-        provider?.player?.setDisplayRoma(false)
-        provider?.player?.setSong(song)
         val lines = song?.lyrics.orEmpty()
+        val translatedLines = lines.count { !it.translation.isNullOrBlank() }
+        val romaLines = lines.count { !it.roma.isNullOrBlank() }
+        val duetLines = lines.count { it.isAlignedRight }
+        provider?.player?.setDisplayTranslation(state.translationSelected && translatedLines > 0)
+        provider?.player?.setDisplayRoma(state.pronunciationSelected && romaLines > 0)
+        provider?.player?.setSong(song)
         val mismatches = lines.count { line -> !line.words.isNullOrEmpty() &&
             line.words!!.joinToString("") { word -> word.text.orEmpty() } != line.text }
         MediaRuntime.log("lyricon: song=${song?.id} src=${state.currentSource?.tag ?: "none"} lines=${lines.size} " +
-            "translated=${lines.count { !it.translation.isNullOrBlank() }} " +
+            "translated=$translatedLines roma=$romaLines duetLines=$duetLines " +
+            "agents=${state.currentAgentSummary ?: "none"} " +
             "wordLines=${lines.count { !it.words.isNullOrEmpty() }} " +
             "multiWordLines=${lines.count { (it.words?.size ?: 0) > 1 }} " +
             "spacingMismatch=$mismatches")
@@ -66,9 +70,14 @@ internal class LyriconIntegration(
             val item = loader.loadClass(names.getString("itemClass"))
             val buildLyrics = model.getDeclaredMethod(names.getString("buildMethod"), pointer).apply { isAccessible = true }
             val loadLyrics = model.getDeclaredMethod(names.getString("loadMethod"), item).apply { isAccessible = true }
-            val installLyrics = PluginProfiles.method("lyrics-install-method")
-            val installedPointer = installLyrics.declaringClass.getDeclaredField(names.getString("installedPointerField"))
-                .apply { check(type == pointer); isAccessible = true }
+            // AM++ 1.7.6+ 若重构了替换歌词安装桥，降级为仅保留原生 REQUEST_MODEL/UI_BUILD 歌词与翻译合并。
+            val installLyrics = runCatching { PluginProfiles.method("lyrics-install-method") }.getOrNull()
+            val installedPointer = installLyrics?.let { method ->
+                runCatching {
+                    method.declaringClass.getDeclaredField(names.getString("installedPointerField"))
+                        .apply { check(type == pointer); isAccessible = true }
+                }.getOrNull()
+            }
             val constructor = model.getConstructor(Application::class.java)
             val nativeType = loader.loadClass("com.apple.android.music.ttml.javanative.model.SongInfo\$SongInfoNative")
             val unwrap = pointer.getMethod("get")
@@ -111,22 +120,18 @@ internal class LyriconIntegration(
             }
             maybeScheduleRetry = {
                 if (scope.isActive) {
-                    // Translation+pronunciation both selected and the subtitle
-                    // slot is already filled with roma: retrying for
-                    // translation text the user may never see is wasted work.
-                    val subtitleSatisfied = state.translationComplete ||
-                        (state.pronunciationSelected && state.subtitleComplete)
-                    if (subtitleSatisfied || !state.translationSelected) {
+                    // 仅真实翻译达标才停止重试；roma/发音不得冒充翻译完成。
+                    val translationSatisfied = state.translationComplete
+                    if (translationSatisfied || !state.translationSelected) {
                         cancelRetry()
                     } else {
                         val delay = translationRetry.onLyrics(state.currentId, state.hasLyrics,
-                            subtitleSatisfied, state.translationSelected)
+                            translationSatisfied, state.translationSelected)
                         if (delay != null) {
                             val runnable = object : Runnable {
                                 override fun run() {
                                     if (!scope.isActive) return
-                                    val satisfiedNow = state.translationComplete ||
-                                        (state.pronunciationSelected && state.subtitleComplete)
+                                    val satisfiedNow = state.translationComplete
                                     if (translationRetry.onRetryFired(state.currentId, state.hasLyrics,
                                             satisfiedNow, state.translationSelected)) {
                                         MediaRuntime.log("lyricon: translation retry " +
@@ -165,55 +170,90 @@ internal class LyriconIntegration(
                 }
             })
             val parser = LyriconNativeSongParser { Html.fromHtml(it, Html.FROM_HTML_MODE_LEGACY).toString() }
-            fun capture(pointer: Any?, source: LyriconLyricSource) {
+            val getTranslationLanguages = runCatching { nativeType.getMethod("getTranslationLanguages") }.getOrNull()
+            fun readStringVector(vector: Any?): List<String> {
+                if (vector == null) return emptyList()
+                val size = runCatching {
+                    (vector.javaClass.getMethod("size").invoke(vector) as? Number)?.toInt()
+                }.getOrNull() ?: return emptyList()
+                if (size <= 0 || size > 256) return emptyList()
+                val getLong = runCatching { vector.javaClass.getMethod("get", java.lang.Long.TYPE) }.getOrNull()
+                val getInt = runCatching { vector.javaClass.getMethod("get", Integer.TYPE) }.getOrNull()
+                return (0 until size).mapNotNull { i ->
+                    val value = when {
+                        getLong != null -> runCatching { getLong.invoke(vector, i.toLong()) }.getOrNull()
+                        getInt != null -> runCatching { getInt.invoke(vector, i) }.getOrNull()
+                        else -> null
+                    }
+                    value as? String
+                }
+            }
+            fun selectTranslationBest(native: Any, language: String) {
+                if (selectTranslation.invoke(native, language) == true) return
+                val available = getTranslationLanguages?.let { m ->
+                    runCatching { readStringVector(m.invoke(native)) }.getOrNull()
+                }.orEmpty()
+                val matched = if (available.isNotEmpty()) {
+                    pickTranslationLanguage(language, available)
+                } else {
+                    fallbackTranslationCandidates(language).firstOrNull { candidate ->
+                        candidate != language && runCatching { selectTranslation.invoke(native, candidate) == true }.getOrDefault(false)
+                    }
+                }
+                if (matched != null && available.isNotEmpty()) {
+                    runCatching { selectTranslation.invoke(native, matched) }
+                }
+            }
+            fun selectPronunciationBest(native: Any) {
+                val pronunciation = matchPronunciation.invoke(null, pronunciationLanguages.invoke(native)) as? String
+                if (pronunciation != null) selectPronunciation.invoke(native, pronunciation)
+            }
+            fun capture(pointer: Any?, source: LyriconLyricSource, fromRequestModel: Boolean = false) {
                 if (pointer == null) return
                 runCatching {
-                    // Installed/UI snapshots may not have translation language
-                    // selected yet (partial translation, e.g. 37/100 lines);
-                    // select it before parsing like the request model does.
+                    // 选择真实翻译语言，并在 requestModel 或已开启发音开关时同步选择发音轨。
                     runCatching {
+                        val native = unwrap.invoke(pointer) ?: return@runCatching
                         val language = systemLanguage.invoke(requestModel) as String
-                        val native = unwrap.invoke(pointer)
-                        if (native != null) selectTranslation.invoke(native, language)
-                    }
-                    val song = parser.parse(pointer) ?: return@runCatching
+                        selectTranslationBest(native, language)
+                        if (fromRequestModel || state.pronunciationSelected) {
+                            runCatching { selectPronunciationBest(native) }
+                        }
+                    }.onFailure { MediaRuntime.log("lyricon translation selection failed", it) }
+                    val parsed = parser.parseWithMeta(pointer) ?: return@runCatching
                     main.post {
                         if (!scope.isActive) return@post
-                        state.lyrics(song, source)
-                        if (song.id == state.currentId) maybeScheduleRetry()
+                        state.lyrics(parsed.song, source, parsed.agentSummary)
+                        if (parsed.song.id == state.currentId) maybeScheduleRetry()
                     }
                 }.onFailure { MediaRuntime.log("lyricon native lyric snapshot failed", it) }
             }
             hook(buildLyrics, object : PluginMethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
-                    val fromRequestModel = param.thisObject === requestModel
-                    // The dedicated request model does not run the UI fragment's F2 language
-                    // setup. Select its translation language before snapshotting its lyrics.
-                    if (param.throwable == null && fromRequestModel) runCatching {
-                        val ptr = param.args.getOrNull(0) ?: return@runCatching
-                        val language = systemLanguage.invoke(param.thisObject) as String
-                        val native = unwrap.invoke(ptr) ?: return@runCatching
-                        selectTranslation.invoke(native, language)
-                        val pronunciation = matchPronunciation.invoke(null, pronunciationLanguages.invoke(native)) as? String
-                        if (pronunciation != null) selectPronunciation.invoke(native, pronunciation)
-                    }.onFailure { MediaRuntime.log("lyricon translation selection failed", it) }
                     if (param.throwable == null) {
+                        val fromRequestModel = param.thisObject === requestModel
                         val source = if (fromRequestModel) LyriconLyricSource.REQUEST_MODEL else LyriconLyricSource.UI_BUILD
-                        capture(param.args.getOrNull(0), source)
+                        capture(param.args.getOrNull(0), source, fromRequestModel = fromRequestModel)
                     }
                 }
             })
             // This also receives the final manual/automatic replacement supplied by AM++.
             val installOwner = java.util.concurrent.atomic.AtomicReference<java.lang.ref.WeakReference<Any>?>(null)
-            hook(installLyrics, object : PluginMethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    param.thisObject?.let { installOwner.set(java.lang.ref.WeakReference(it)) }
-                    if (param.throwable == null) runCatching {
-                        val ptr = installedPointer.get(param.thisObject) ?: param.args.getOrNull(0)
-                        capture(ptr, LyriconLyricSource.INSTALLED)
-                    }.onFailure { MediaRuntime.log("lyricon installed lyric snapshot failed", it) }
-                }
-            })
+            if (installLyrics != null && installedPointer != null) {
+                runCatching {
+                    hook(installLyrics, object : PluginMethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            param.thisObject?.let { installOwner.set(java.lang.ref.WeakReference(it)) }
+                            if (param.throwable == null) runCatching {
+                                val ptr = installedPointer.get(param.thisObject) ?: param.args.getOrNull(0)
+                                capture(ptr, LyriconLyricSource.INSTALLED)
+                            }.onFailure { MediaRuntime.log("lyricon installed lyric snapshot failed", it) }
+                        }
+                    })
+                }.onFailure { MediaRuntime.log("lyricon installed hook unavailable; keeping native lyrics", it) }
+            } else {
+                MediaRuntime.log("lyricon installed bridge unavailable; keeping native lyrics")
+            }
             // Tcrrry publishes late replacement lyrics through the host result
             // container, which does not re-run the install hook above. It
             // broadcasts (same process/package) so we can re-capture the
@@ -238,7 +278,9 @@ internal class LyriconIntegration(
                         cancelRetry()
                         translationRetry.resetAttempts(id)
                         val owner = installOwner.get()?.get()
-                        val ptr = owner?.let { runCatching { installedPointer.get(it) }.getOrNull() }
+                        val ptr = if (owner != null && installedPointer != null) {
+                            runCatching { installedPointer.get(owner) }.getOrNull()
+                        } else null
                         if (ptr != null) capture(ptr, LyriconLyricSource.INSTALLED)
                         if (!translationsJson.isNullOrBlank()) runCatching {
                             val json = org.json.JSONObject(translationsJson)
@@ -251,13 +293,13 @@ internal class LyriconIntegration(
                 }
             }
             val tcrrryFilter = IntentFilter("dev.kifranei.ampp.media.action.TCRRRY_LYRICS_PUBLISHED")
-            if (Build.VERSION.SDK_INT >= 33) application.registerReceiver(tcrrryPublished, tcrrryFilter, Context.RECEIVER_NOT_EXPORTED)
-            else application.registerReceiver(tcrrryPublished, tcrrryFilter)
+            registerInternalReceiver(tcrrryPublished, tcrrryFilter)
             scope.onClose { application.unregisterReceiver(tcrrryPublished) }
             hook(MediaSession::class.java.getDeclaredMethod("setMetadata", MediaMetadata::class.java), object : PluginMethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (param.throwable != null) return
                     val metadata = param.args.getOrNull(0) as? MediaMetadata
+                    if (MediaNotificationLyricBridge.isPatchedMetadata(metadata)) return
                     val owner = param.thisObject
                     main.post {
                         if (!scope.isActive) return@post
@@ -299,21 +341,32 @@ internal class LyriconIntegration(
                 main.post { provider?.destroy(); provider = null; playback = null; main.removeCallbacksAndMessages(null) }
             }
             var selection = LyriconAuxiliarySelection()
-            fun updateSelection(next: LyriconAuxiliarySelection) {
-                selection = next
+            fun updateSelection(transform: (LyriconAuxiliarySelection) -> LyriconAuxiliarySelection) {
                 main.post {
                     if (!scope.isActive) return@post
-                    state.auxiliary(next)
+                    val previous = selection
+                    val next = transform(previous)
+                    if (next == previous) return@post
+                    selection = next
                     MediaRuntime.log("lyricon: auxiliary translation=${next.translation} pronunciation=${next.pronunciation}")
+                    state.auxiliary(next)
+                    if (!previous.translation && next.translation && !state.translationComplete) {
+                        val currentId = state.currentId
+                        if (currentId != null) {
+                            cancelRetry()
+                            translationRetry.resetAttempts(currentId)
+                            request(force = true)
+                        }
+                    }
                     maybeScheduleRetry()
                 }
             }
-            val removeTranslation = observeLyriconSelection(requestModel, translationSelected, observerType) {
-                updateSelection(selection.copy(translation = it))
+            val removeTranslation = observeLyriconSelection(requestModel, translationSelected, observerType) { value ->
+                updateSelection { it.copy(translation = value) }
             }
             scope.onClose { main.post { removeTranslation() } }
-            val removePronunciation = observeLyriconSelection(requestModel, pronunciationSelected, observerType) {
-                updateSelection(selection.copy(pronunciation = it))
+            val removePronunciation = observeLyriconSelection(requestModel, pronunciationSelected, observerType) { value ->
+                updateSelection { it.copy(pronunciation = value) }
             }
             scope.onClose { main.post { removePronunciation() } }
             provider?.service?.addConnectionListener {
@@ -345,11 +398,63 @@ internal class LyriconIntegration(
         } catch (error: Throwable) { scope.close(); throw error }
     }
 
+    // API 33+ 已显式传递 RECEIVER_NOT_EXPORTED；API 32 及以下无三参重载，避免引入 AndroidX ContextCompat 依赖。
+    @android.annotation.SuppressLint("UnspecifiedRegisterReceiverFlag")
+    private fun registerInternalReceiver(receiver: BroadcastReceiver, filter: IntentFilter) {
+        if (Build.VERSION.SDK_INT >= 33) application.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        else application.registerReceiver(receiver, filter)
+    }
+
     private fun screenOn(): Boolean = (application.getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
     private fun position(): Long {
         val value = playback ?: return 0L
         val elapsed = if (value.state == PlaybackState.STATE_PLAYING && value.lastPositionUpdateTime > 0)
             (SystemClock.elapsedRealtime() - value.lastPositionUpdateTime).coerceAtLeast(0) else 0L
         return (value.position + elapsed * value.playbackSpeed).toLong().coerceAtLeast(0)
+    }
+}
+
+/** 按系统语言与可用翻译轨匹配最佳翻译语言标签，严格排除 `*-Latn` 等音译标签。 */
+internal fun pickTranslationLanguage(systemLanguage: String, available: List<String>): String? {
+    val candidates = available.map(String::trim).filter {
+        it.isNotEmpty() && !it.endsWith("-Latn", ignoreCase = true) && !it.contains("-Latn-", ignoreCase = true)
+    }
+    if (candidates.isEmpty()) return null
+    val wanted = systemLanguage.trim()
+    if (wanted.isEmpty()) return null
+    candidates.firstOrNull { it.equals(wanted, ignoreCase = true) }?.let { return it }
+
+    val lower = wanted.lowercase()
+    val wantsHans = lower.startsWith("zh-hans") || lower == "zh-cn" || lower == "zh-sg" || lower == "zh"
+    val wantsHant = lower.startsWith("zh-hant") || lower == "zh-tw" || lower == "zh-hk" || lower == "zh-mo"
+    if (wantsHans) {
+        for (tag in listOf("zh-Hans", "zh-CN", "zh-SG", "zh-Hans-CN", "zh")) {
+            candidates.firstOrNull { it.equals(tag, ignoreCase = true) }?.let { return it }
+        }
+        candidates.firstOrNull { it.lowercase().startsWith("zh-hans") }?.let { return it }
+    }
+    if (wantsHant) {
+        for (tag in listOf("zh-Hant", "zh-TW", "zh-HK", "zh-MO", "zh-Hant-TW", "zh-Hant-HK")) {
+            candidates.firstOrNull { it.equals(tag, ignoreCase = true) }?.let { return it }
+        }
+        candidates.firstOrNull { it.lowercase().startsWith("zh-hant") }?.let { return it }
+    }
+    val base = lower.substringBefore('-')
+    if (base.isNotEmpty() && base != "zh") {
+        candidates.firstOrNull { it.lowercase() == base }?.let { return it }
+        candidates.firstOrNull { it.lowercase().startsWith("$base-") }?.let { return it }
+    }
+    return null
+}
+
+/** 宿主缺失 getTranslationLanguages 时使用的按字形兜底翻译语言列表。 */
+internal fun fallbackTranslationCandidates(systemLanguage: String): List<String> {
+    val lower = systemLanguage.trim().lowercase()
+    return when {
+        lower.startsWith("zh-hans") || lower == "zh-cn" || lower == "zh-sg" || lower == "zh" ->
+            listOf("zh-Hans", "zh-CN", "zh-SG", "zh-Hans-CN", "zh")
+        lower.startsWith("zh-hant") || lower == "zh-tw" || lower == "zh-hk" || lower == "zh-mo" ->
+            listOf("zh-Hant", "zh-TW", "zh-HK", "zh-MO", "zh-Hant-TW", "zh-Hant-HK")
+        else -> listOfNotNull(lower.substringBefore('-').takeIf { it.isNotEmpty() })
     }
 }

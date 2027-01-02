@@ -38,6 +38,214 @@ class LyriconNativeSongParserTest {
         LyriconNativeSongParser().parse(Ptr(NativeSong(123, OversizedVector())))
     }
 
+    @Test fun `other agent type and group chorus align non-primary lines right`() {
+        val agents = listOf(
+            NativeLyricsAgent("v1", NativeLyricsAgentKind.PERSON, 1L),
+            NativeLyricsAgent("v1000", NativeLyricsAgentKind.OTHER, 5L),
+            NativeLyricsAgent("v3", NativeLyricsAgentKind.GROUP, 3L),
+        )
+        val right = computeRightAlignedIndices(
+            agents = agents,
+            lineAgents = listOf("v1", "v1000", "v3", "v1000", "v1"),
+            lineTexts = listOf("a", "b", "c", "d", "e"),
+        )
+        assertEquals(setOf(1, 2, 3), right)
+    }
+
+    @Test fun `multi-agent song anchors v1 left and never flips primary right`() {
+        val agents = listOf(
+            NativeLyricsAgent("v1", NativeLyricsAgentKind.fromTtmlType("person")),
+            NativeLyricsAgent("v2", NativeLyricsAgentKind.fromTtmlType("person")),
+            NativeLyricsAgent("v3", NativeLyricsAgentKind.fromTtmlType("person")),
+            NativeLyricsAgent("g1", NativeLyricsAgentKind.fromTtmlType("group")),
+        )
+        val right = computeRightAlignedIndices(
+            agents = agents,
+            lineAgents = listOf("v1", "v2", "g1", "v2", "v3", "v1"),
+            lineTexts = listOf("l1", "l2", "all", "l2b", "l3", "l1b"),
+        )
+        // v1(左) 恒靠左，其余非主声部 v2 / g1 / v3 均靠右。
+        assertEquals(setOf(1, 2, 3, 4), right)
+    }
+
+    @Test fun `mixed person and other agents parse right-aligned lines and agent summary`() {
+        val native = NativeSongWithAgents(
+            id = 1679278167,
+            agents = Vector(TypedAgent("v1", 1L), TypedAgent("v2", 1L), TypedAgent("v1000", 5L)),
+            sections = Vector(
+                Section(
+                    Vector(
+                        LineWithAgent("v1", "lead", begin = 1000),
+                        LineWithAgent("v2", "duet", begin = 2000),
+                        LineWithAgent("v1000", "call1", begin = 3000),
+                        LineWithAgent("v1000", "call2", begin = 4000),
+                    ),
+                ),
+            ),
+        )
+        val parsed = LyriconNativeSongParser().parseWithMeta(Ptr(native))!!
+        assertEquals(listOf(false, true, true, true), parsed.song.lyrics!!.map { it.isAlignedRight })
+        assertEquals("v1(person):1,v2(person):1,v1000(other):2", parsed.agentSummary)
+    }
+
+    @Test fun `mixed person and group agents right-align v2 and v1000 group`() {
+        val native = NativeSongWithAgents(
+            id = 1679278167,
+            agents = Vector(TypedAgent("v1", 1L), TypedAgent("v2", 1L), TypedAgent("v1000", 3L)),
+            sections = Vector(
+                Section(
+                    Vector(
+                        LineWithAgent("v1", "main1", begin = 1000),
+                        LineWithAgent("v2", "part2", begin = 2000),
+                        LineWithAgent("v1000", "group1", begin = 3000),
+                        LineWithAgent("v1000", "group2", begin = 4000),
+                        LineWithAgent("v1", "main2", begin = 5000),
+                    ),
+                ),
+            ),
+        )
+        val parsed = LyriconNativeSongParser().parseWithMeta(Ptr(native))!!
+        assertEquals(listOf(false, true, true, true, false), parsed.song.lyrics!!.map { it.isAlignedRight })
+        assertEquals("v1(person):2,v2(person):1,v1000(group):2", parsed.agentSummary)
+    }
+
+    @Test fun `v1 stays primary after v2000 and lookup handles undeclared or unknown types`() {
+        val native = NativeSongWithLookup(
+            id = 1679278167,
+            agents = Vector(TypedAgent("v2000", 5L), TypedAgent("v1", 1L), TypedAgent("v3", 99L)),
+            sections = Vector(
+                Section(
+                    Vector(
+                        LineWithAgent("v2000", "other", begin = 1000),
+                        LineWithAgent("v1", "lead", begin = 2000),
+                        LineWithAgent("v3", "unknownType", begin = 3000),
+                        LineWithAgent("v1000", "undeclared", begin = 4000),
+                        LineWithAgent("v4", "lookedUp", begin = 5000),
+                    ),
+                ),
+            ),
+            lookup = mapOf("v4" to TypedAgent("v4", 3L)),
+        )
+        val parsed = LyriconNativeSongParser().parseWithMeta(Ptr(native))!!
+        assertEquals(listOf(true, false, true, true, true), parsed.song.lyrics!!.map { it.isAlignedRight })
+        assertEquals("v2000(other):1,v1(person):1,v3(type99):1,v4(group):1,v1000(undeclared):1", parsed.agentSummary)
+    }
+
+    @Test fun `solo person or solo group song keeps all lines left-aligned`() {
+        val soloPerson = computeRightAlignedIndices(
+            agents = listOf(NativeLyricsAgent("v1", NativeLyricsAgentKind.PERSON, 1L)),
+            lineAgents = listOf("v1", "v1"),
+            lineTexts = listOf("a", "b"),
+        )
+        val soloGroup = computeRightAlignedIndices(
+            agents = listOf(NativeLyricsAgent("g1", NativeLyricsAgentKind.GROUP, 3L)),
+            lineAgents = listOf("g1", "g1"),
+            lineTexts = listOf("a", "b"),
+        )
+        assertEquals(emptySet<Int>(), soloPerson)
+        assertEquals(emptySet<Int>(), soloGroup)
+    }
+
+    @Test fun `x-bg standalone and nested lines and word agent fallback behave cleanly`() {
+        val native = NativeSongWithAgents(
+            id = 1679278167,
+            agents = Vector(TypedAgent("v1", 1L), TypedAgent("v1000", 3L)),
+            sections = Vector(
+                Section(
+                    Vector(
+                        // 嵌套 x-bg：主文本非空且行 agent=v1，即使背景词带 v1000 也不应抢占主行左对齐。
+                        FlexLine(
+                            agent = "v1",
+                            text = "main line",
+                            bgText = "(echo)",
+                            begin = 1000,
+                            words = Vector(AgentWord("main line", null)),
+                            bgWords = Vector(AgentWord("(echo)", "v1000")),
+                        ),
+                        // 独立 x-bg：主文本为空，应回退读取 bgWords 的 agent=v1000 并右对齐。
+                        FlexLine(
+                            agent = null,
+                            text = "",
+                            bgText = "(shout)",
+                            begin = 2000,
+                            words = Vector(),
+                            bgWords = Vector(AgentWord("(shout)", "v1000")),
+                        ),
+                        // 行未标 agent 但主词带 v1000，应从主词继承并右对齐。
+                        FlexLine(
+                            agent = null,
+                            text = "word tagged",
+                            bgText = "",
+                            begin = 3000,
+                            words = Vector(AgentWord("word tagged", "v1000")),
+                            bgWords = Vector(),
+                        ),
+                        // 后续主唱行仍靠左，不受独立空主文本 x-bg 行影响。
+                        FlexLine(
+                            agent = "v1",
+                            text = "main again",
+                            bgText = "",
+                            begin = 4000,
+                            words = Vector(),
+                            bgWords = Vector(),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val parsed = LyriconNativeSongParser().parseWithMeta(Ptr(native))!!
+        assertEquals(listOf(false, true, true, false), parsed.song.lyrics!!.map { it.isAlignedRight })
+        assertEquals("v1(person):2,v1000(group):2", parsed.agentSummary)
+    }
+
+    @Test fun `missing agent types fall back to line agent order and section agent is inherited`() {
+        val section = SectionWithAgent(
+            "v1000",
+            Vector(LineWithAgent(null, "right line", begin = 2000)),
+        )
+        val sectionPrimary = SectionWithAgent(
+            "v1",
+            Vector(LineWithAgent(null, "left line", begin = 1000)),
+        )
+        val native = NativeSongWithAgents(
+            id = 1679278167,
+            agents = Vector(TypedAgent("v1", 1L), TypedAgent("v1000", 5L)),
+            sections = Vector(section, sectionPrimary),
+        )
+        val song = LyriconNativeSongParser().parse(Ptr(native))!!
+        val lines = song.lyrics!!
+        assertEquals(listOf("left line", "right line"), lines.map { it.text })
+        assertFalse(lines[0].isAlignedRight)
+        assertTrue(lines[1].isAlignedRight)
+        assertEquals("翻译", lines[1].translation)
+        assertEquals("hatsuon", lines[1].roma)
+        assertEquals("bg", lines[1].secondary)
+
+        val fallbackRight = computeRightAlignedIndices(
+            agents = emptyList(),
+            lineAgents = listOf("a", "b", "a"),
+            lineTexts = listOf("x", "y", "z"),
+        )
+        assertEquals(setOf(1), fallbackRight)
+    }
+
+    @Test fun `pickTranslationLanguage excludes Latin transliteration tags`() {
+        assertEquals(
+            "zh-Hans",
+            pickTranslationLanguage("zh-CN", listOf("ja-Latn", "en-Latn", "zh-Hans", "zh-Hant")),
+        )
+        assertEquals(
+            "zh-Hant",
+            pickTranslationLanguage("zh-TW", listOf("ja-Latn", "zh-Hans", "zh-Hant")),
+        )
+        assertNull(pickTranslationLanguage("zh-Hans", listOf("ja-Latn", "en-Latn")))
+        assertNull(pickTranslationLanguage("zh-Hans", listOf("zh-Hant")))
+        assertEquals(
+            "zh-Hans",
+            fallbackTranslationCandidates("zh-CN").first(),
+        )
+    }
+
     class Ptr(private val value: Any?) { fun get() = value }
     class Vector(vararg values: Any) {
         private val items = values.toList()
@@ -51,8 +259,19 @@ class LyriconNativeSongParserTest {
         fun getAgents() = Vector(Agent("v1"), Agent("v2"))
         fun getSections() = sections
     }
+    class NativeSongWithAgents(private val id: Long, private val agents: Vector, private val sections: Vector) {
+        fun getAdamId() = id
+        fun getDuration() = 4000
+        fun getAgents() = agents
+        fun getSections() = sections
+    }
     class Agent(private val id: String) { fun getId() = id; fun getType_() = 1L }
+    class TypedAgent(private val id: String, private val type: Long) { fun getId() = id; fun getType_() = type }
     class Section(private val lines: Vector) { fun getLines() = lines }
+    class SectionWithAgent(private val agent: String, private val lines: Vector) {
+        fun getAgent() = agent
+        fun getLines() = lines
+    }
     open class Timing {
         fun getBegin() = 1000
         fun getEnd() = 2000
@@ -69,10 +288,62 @@ class LyriconNativeSongParserTest {
         fun getHtmlTranslatedBackgroundVocalsLineText() = ""
         fun getHtmlPronunciationLineText() = "hello"
     }
+    class LineWithAgent(private val agent: String?, private val text: String, private val begin: Int) {
+        fun getBegin() = begin
+        fun getEnd() = begin + 1000
+        fun getDuration() = 1000
+        fun getAgent() = agent
+        fun getHtmlLineText() = text
+        fun getWords() = Vector()
+        fun getBackgroundWords(parenthesis: Boolean) = Vector()
+        fun getHtmlBackgroundVocalsLineText() = "bg"
+        fun getHtmlTranslationLineText() = "翻译"
+        fun getHtmlTranslatedBackgroundVocalsLineText() = ""
+        fun getHtmlPronunciationLineText() = "hatsuon"
+    }
     class Word(private val text: String) {
         fun getHtmlLineText() = text
         fun getBegin() = 1000
         fun getEnd() = 1250
         fun getDuration() = 250
+    }
+    class AgentWord(private val text: String, private val agent: String?) {
+        fun getHtmlLineText() = text
+        fun getBegin() = 1000
+        fun getEnd() = 1250
+        fun getDuration() = 250
+        fun getAgent() = agent
+    }
+    class FlexLine(
+        private val agent: String?,
+        private val text: String,
+        private val bgText: String,
+        private val begin: Int,
+        private val words: Vector,
+        private val bgWords: Vector,
+    ) {
+        fun getBegin() = begin
+        fun getEnd() = begin + 1000
+        fun getDuration() = 1000
+        fun getAgent() = agent
+        fun getHtmlLineText() = text
+        fun getWords() = words
+        fun getBackgroundWords(parenthesis: Boolean) = bgWords
+        fun getHtmlBackgroundVocalsLineText() = bgText
+        fun getHtmlTranslationLineText() = ""
+        fun getHtmlTranslatedBackgroundVocalsLineText() = ""
+        fun getHtmlPronunciationLineText() = ""
+    }
+    class NativeSongWithLookup(
+        private val id: Long,
+        private val agents: Vector,
+        private val sections: Vector,
+        private val lookup: Map<String, TypedAgent>,
+    ) {
+        fun getAdamId() = id
+        fun getDuration() = 4000
+        fun getAgents() = agents
+        fun getSections() = sections
+        fun getAgent(id: String): Ptr? = lookup[id]?.let(::Ptr)
     }
 }

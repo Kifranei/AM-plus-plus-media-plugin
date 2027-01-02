@@ -20,8 +20,11 @@ internal class LyriconSongState(
         val source: LyriconLyricSource,
         val updatedAtMs: Long,
         val hasTranslation: Boolean,
-        val hasTranslationText: Boolean,
+        val hasRoma: Boolean,
+        val hasRightAligned: Boolean,
+        val agentSummary: String?,
         val translationRatio: Float,
+        val romaRatio: Float,
         val subtitleRatio: Float,
         val hasWordTiming: Boolean,
     )
@@ -35,21 +38,24 @@ internal class LyriconSongState(
     val currentId: String? get() = metadata?.id
     val hasLyrics: Boolean get() = !metadata?.id?.let(songs::get)?.song?.lyrics.isNullOrEmpty()
     val currentSource: LyriconLyricSource? get() = metadata?.id?.let(songs::get)?.source
+    val currentAgentSummary: String? get() = metadata?.id?.let(songs::get)?.agentSummary
     /** True when the current track's cached lyrics carry actual translation text (roma does not count). */
-    val currentHasTranslation: Boolean get() = metadata?.id?.let(songs::get)?.hasTranslationText == true
+    val currentHasTranslation: Boolean get() = metadata?.id?.let(songs::get)?.hasTranslation == true
+    /** True when the current track's cached lyrics carry pronunciation/roma text. */
+    val currentHasRoma: Boolean get() = metadata?.id?.let(songs::get)?.hasRoma == true
     val translationSelected: Boolean get() = auxiliary.translation
     val pronunciationSelected: Boolean get() = auxiliary.pronunciation
-    /** Published subtitle slot already filled (translation, or roma when both
-     *  translation and pronunciation are selected): no retry needed. */
+    /** True when at least half of lines carry any auxiliary text (translation or roma). */
     val subtitleComplete: Boolean get() =
         (metadata?.id?.let(songs::get)?.subtitleRatio ?: 0f) >= 0.5f
-    /** Partial translation (e.g. 14/56 lines) still needs retry; toggling translation in Tcrrry used to be required to complete it (2026-12-29). */
+    /** Partial translation (e.g. 14/56 lines) still needs retry; roma never satisfies this. */
     val translationComplete: Boolean get() = (metadata?.id?.let(songs::get)?.translationRatio ?: 0f) >= 0.5f
 
     fun auxiliary(selection: LyriconAuxiliarySelection) {
         if (selection == auxiliary) return
         auxiliary = selection
-        sendCurrent()
+        // 辅助开关切换时强制重推当前歌曲（含仅同步 display flags 的场景）。
+        sendCurrent(force = metadata != null)
     }
 
     fun metadata(song: Song?): Boolean {
@@ -59,14 +65,52 @@ internal class LyriconSongState(
         return changed
     }
 
-    fun lyrics(song: Song, installed: Boolean = false) =
-        lyrics(song, if (installed) LyriconLyricSource.INSTALLED else LyriconLyricSource.REQUEST_MODEL)
+    fun lyrics(song: Song, installed: Boolean = false, agentSummary: String? = null) =
+        lyrics(song, if (installed) LyriconLyricSource.INSTALLED else LyriconLyricSource.REQUEST_MODEL, agentSummary)
 
-    fun lyrics(song: Song, source: LyriconLyricSource) {
+    fun lyrics(song: Song, source: LyriconLyricSource, agentSummary: String? = null) {
         val id = song.id ?: return
         val now = clock()
-        val incoming = toCached(song.deepCopy(), source, now)
+        val incoming = toCached(song.deepCopy(), source, now, agentSummary)
         val existing = songs[id]
+        if (existing != null && sameLyricText(existing.song, incoming.song)) {
+            if (!shouldAccept(existing, incoming, now)) {
+                var patched = existing.song
+                var nextSummary = existing.agentSummary
+                var changed = false
+                // 同文本被拒收时（例如现有翻译更全），若来包补充了缺失的 roma，仅填补空白 roma 通道。
+                if (incoming.romaRatio > existing.romaRatio) {
+                    mergeMissingRoma(patched, incoming.song)?.let {
+                        patched = it
+                        changed = true
+                    }
+                }
+                // 若来包补充了缺失的对唱右对齐标记，按行合并并保留更高优先级的声部摘要。
+                if (!existing.hasRightAligned && incoming.hasRightAligned) {
+                    mergeMissingAlignment(patched, incoming.song)?.let {
+                        patched = it
+                        nextSummary = pickAgentSummary(incoming.agentSummary, existing.agentSummary)
+                        changed = true
+                    }
+                }
+                if (changed) {
+                    songs[id] = toCached(patched, existing.source, existing.updatedAtMs, nextSummary)
+                    if (id == currentId) sendCurrent()
+                }
+                return
+            }
+            // 同文本接受更新时保留已有 roma 与右对齐（绝不跨歌曲或跨不同文本借用）。
+            var enriched = if (existing.hasRoma) mergeMissingRoma(incoming.song, existing.song) ?: incoming.song else incoming.song
+            val nextSummary = if (!incoming.hasRightAligned && existing.hasRightAligned) {
+                enriched = mergeMissingAlignment(enriched, existing.song) ?: enriched
+                pickAgentSummary(existing.agentSummary, incoming.agentSummary)
+            } else {
+                pickAgentSummary(incoming.agentSummary, existing.agentSummary)
+            }
+            songs[id] = toCached(enriched, source, now, nextSummary)
+            if (id == currentId) sendCurrent()
+            return
+        }
         if (!shouldAccept(existing, incoming, now)) return
         songs[id] = incoming
         if (id == currentId) sendCurrent()
@@ -83,7 +127,7 @@ internal class LyriconSongState(
             else line.copy(translation = text)
         }
         if (merged == lines) return
-        songs[id] = toCached(existing.song.copy(lyrics = merged), existing.source, clock())
+        songs[id] = toCached(existing.song.copy(lyrics = merged), existing.source, clock(), existing.agentSummary)
         if (id == currentId) sendCurrent()
     }
 
@@ -95,8 +139,10 @@ internal class LyriconSongState(
 
         val withinRaceWindow = (now - existing.updatedAtMs) in 0..RACE_WINDOW_MS
         val losesTranslation = existing.hasTranslation && !incoming.hasTranslation
+        val losesRoma = existing.hasRoma && !incoming.hasRoma
         val losesWordTiming = existing.hasWordTiming && !incoming.hasWordTiming
-        val isDowngrade = losesTranslation || losesWordTiming
+        val isDowngrade = losesTranslation || losesWordTiming ||
+            (losesRoma && incoming.translationRatio <= existing.translationRatio)
         val sameContent = sameLyricText(existing.song, incoming.song)
         // Same text with a lower translation ratio is always a downgrade,
         // whichever source it arrives from (partial -> fuller is the
@@ -151,6 +197,38 @@ internal class LyriconSongState(
         }
     }
 
+    private fun mergeMissingRoma(target: Song, donor: Song): Song? {
+        val targetLines = target.lyrics.orEmpty()
+        val donorLines = donor.lyrics.orEmpty()
+        if (targetLines.isEmpty() || targetLines.size != donorLines.size) return null
+        var changed = false
+        val merged = targetLines.mapIndexed { index, line ->
+            val donorRoma = donorLines[index].roma?.takeIf { it.isNotBlank() }
+            if (donorRoma != null && line.roma.isNullOrBlank()) {
+                changed = true
+                line.copy(roma = donorRoma)
+            } else line
+        }
+        return if (changed) target.copy(lyrics = merged) else null
+    }
+
+    private fun mergeMissingAlignment(target: Song, donor: Song): Song? {
+        val targetLines = target.lyrics.orEmpty()
+        val donorLines = donor.lyrics.orEmpty()
+        if (targetLines.isEmpty() || targetLines.size != donorLines.size) return null
+        if (targetLines.any { it.isAlignedRight } || donorLines.none { it.isAlignedRight }) return null
+        val merged = targetLines.mapIndexed { index, line ->
+            if (donorLines[index].isAlignedRight) line.copy(isAlignedRight = true) else line
+        }
+        return target.copy(lyrics = merged)
+    }
+
+    private fun pickAgentSummary(preferred: String?, fallback: String?): String? =
+        preferred?.takeIf { it.isNotBlank() && it != "none" }
+            ?: fallback?.takeIf { it.isNotBlank() && it != "none" }
+            ?: preferred?.takeIf { it.isNotBlank() }
+            ?: fallback?.takeIf { it.isNotBlank() }
+
     private fun sameLyricText(a: Song, b: Song): Boolean {
         val la = a.lyrics.orEmpty()
         val lb = b.lyrics.orEmpty()
@@ -161,15 +239,21 @@ internal class LyriconSongState(
         return true
     }
 
-    private fun toCached(song: Song, source: LyriconLyricSource, now: Long): CachedLyrics {
+    private fun toCached(song: Song, source: LyriconLyricSource, now: Long, agentSummary: String?): CachedLyrics {
         val lines = song.lyrics.orEmpty()
+        val hasTranslation = lines.any { !it.translation.isNullOrBlank() }
+        val hasRoma = lines.any { !it.roma.isNullOrBlank() }
+        val hasRightAligned = lines.any { it.isAlignedRight }
         return CachedLyrics(
             song = song,
             source = source,
             updatedAtMs = now,
-            hasTranslation = lines.any { !it.translation.isNullOrBlank() || !it.roma.isNullOrBlank() },
-            hasTranslationText = lines.any { !it.translation.isNullOrBlank() },
+            hasTranslation = hasTranslation,
+            hasRoma = hasRoma,
+            hasRightAligned = hasRightAligned,
+            agentSummary = agentSummary,
             translationRatio = if (lines.isEmpty()) 0f else lines.count { !it.translation.isNullOrBlank() }.toFloat() / lines.size,
+            romaRatio = if (lines.isEmpty()) 0f else lines.count { !it.roma.isNullOrBlank() }.toFloat() / lines.size,
             subtitleRatio = if (lines.isEmpty()) 0f else lines.count {
                 !it.translation.isNullOrBlank() || !it.roma.isNullOrBlank()
             }.toFloat() / lines.size,
@@ -177,12 +261,12 @@ internal class LyriconSongState(
         )
     }
 
-    private fun sendCurrent() {
+    private fun sendCurrent(force: Boolean = false) {
         val base = metadata
         val lyrics = base?.id?.let(songs::get)?.song
         val next = base?.copy(duration = base.duration.takeIf { it > 0 } ?: lyrics?.duration ?: 0L,
             lyrics = lyrics?.lyrics)?.let(auxiliary::apply)
-        if (next != sent) { sent = next; publish(next) }
+        if (force || next != sent) { sent = next; publish(next) }
     }
 
     companion object {
