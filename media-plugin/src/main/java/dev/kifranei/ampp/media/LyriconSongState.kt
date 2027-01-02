@@ -12,8 +12,10 @@ internal enum class LyriconLyricSource(val tag: String) {
 internal class LyriconSongState(
     private val clock: () -> Long,
     private val publish: (Song?) -> Unit,
+    private val onDecision: ((String) -> Unit)? = null,
 ) {
-    constructor(publish: (Song?) -> Unit) : this(System::currentTimeMillis, publish)
+    constructor(publish: (Song?) -> Unit) : this(System::currentTimeMillis, publish, null)
+    constructor(publish: (Song?) -> Unit, onDecision: (String) -> Unit) : this(System::currentTimeMillis, publish, onDecision)
 
     private data class CachedLyrics(
         val song: Song,
@@ -23,6 +25,10 @@ internal class LyriconSongState(
         val hasRoma: Boolean,
         val hasRightAligned: Boolean,
         val agentSummary: String?,
+        val translationTargetLanguage: String?,
+        val translationLanguage: String?,
+        val translatedCount: Int,
+        val lineCount: Int,
         val translationRatio: Float,
         val romaRatio: Float,
         val subtitleRatio: Float,
@@ -39,6 +45,7 @@ internal class LyriconSongState(
     val hasLyrics: Boolean get() = !metadata?.id?.let(songs::get)?.song?.lyrics.isNullOrEmpty()
     val currentSource: LyriconLyricSource? get() = metadata?.id?.let(songs::get)?.source
     val currentAgentSummary: String? get() = metadata?.id?.let(songs::get)?.agentSummary
+    val currentTranslationLanguage: String? get() = metadata?.id?.let(songs::get)?.translationLanguage
     /** True when the current track's cached lyrics carry actual translation text (roma does not count). */
     val currentHasTranslation: Boolean get() = metadata?.id?.let(songs::get)?.hasTranslation == true
     /** True when the current track's cached lyrics carry pronunciation/roma text. */
@@ -61,20 +68,55 @@ internal class LyriconSongState(
     fun metadata(song: Song?): Boolean {
         val changed = song?.id != metadata?.id
         metadata = song
+        if (changed) {
+            val cached = song?.id?.let(songs::get)
+            if (cached != null) {
+                onDecision?.invoke(
+                    "lyricon: cache_hit song=${song.id} src=${cached.source.tag} " +
+                        "translated=${cached.translatedCount}/${cached.lineCount} " +
+                        "transLang=${cached.translationLanguage ?: "none"}"
+                )
+            }
+        }
         sendCurrent()
         return changed
     }
 
-    fun lyrics(song: Song, installed: Boolean = false, agentSummary: String? = null) =
-        lyrics(song, if (installed) LyriconLyricSource.INSTALLED else LyriconLyricSource.REQUEST_MODEL, agentSummary)
+    fun lyrics(
+        song: Song,
+        installed: Boolean = false,
+        agentSummary: String? = null,
+        translationTargetLanguage: String? = null,
+        translationLanguage: String? = null,
+    ) = lyrics(
+        song = song,
+        source = if (installed) LyriconLyricSource.INSTALLED else LyriconLyricSource.REQUEST_MODEL,
+        agentSummary = agentSummary,
+        translationTargetLanguage = translationTargetLanguage,
+        translationLanguage = translationLanguage,
+    )
 
-    fun lyrics(song: Song, source: LyriconLyricSource, agentSummary: String? = null) {
+    fun lyrics(
+        song: Song,
+        source: LyriconLyricSource,
+        agentSummary: String? = null,
+        translationTargetLanguage: String? = null,
+        translationLanguage: String? = null,
+    ) {
         val id = song.id ?: return
         val now = clock()
-        val incoming = toCached(song.deepCopy(), source, now, agentSummary)
+        val incoming = toCached(
+            song = song.deepCopy(),
+            source = source,
+            now = now,
+            agentSummary = agentSummary,
+            translationTargetLanguage = normalizeLangKey(translationTargetLanguage),
+            translationLanguage = translationLanguage?.trim()?.takeIf { it.isNotEmpty() },
+        )
         val existing = songs[id]
+        val rejectReason = evaluateAcceptance(existing, incoming, now)
         if (existing != null && sameLyricText(existing.song, incoming.song)) {
-            if (!shouldAccept(existing, incoming, now)) {
+            if (rejectReason != null) {
                 var patched = existing.song
                 var nextSummary = existing.agentSummary
                 var changed = false
@@ -94,8 +136,26 @@ internal class LyriconSongState(
                     }
                 }
                 if (changed) {
-                    songs[id] = toCached(patched, existing.source, existing.updatedAtMs, nextSummary)
-                    if (id == currentId) sendCurrent()
+                    songs[id] = toCached(
+                        song = patched,
+                        source = existing.source,
+                        now = existing.updatedAtMs,
+                        agentSummary = nextSummary,
+                        translationTargetLanguage = existing.translationTargetLanguage,
+                        translationLanguage = existing.translationLanguage,
+                    )
+                    if (id == currentId) {
+                        onDecision?.invoke(
+                            "lyricon: merge_on_drop song=$id incoming=[${snapshotSummary(incoming)}] " +
+                                "kept=[${snapshotSummary(existing)}] reason=$rejectReason"
+                        )
+                        sendCurrent()
+                    }
+                } else if (id == currentId) {
+                    onDecision?.invoke(
+                        "lyricon: drop song=$id incoming=[${snapshotSummary(incoming)}] " +
+                            "kept=[${snapshotSummary(existing)}] reason=$rejectReason"
+                    )
                 }
                 return
             }
@@ -107,11 +167,32 @@ internal class LyriconSongState(
             } else {
                 pickAgentSummary(incoming.agentSummary, existing.agentSummary)
             }
-            songs[id] = toCached(enriched, source, now, nextSummary)
+            val nextTargetLang = incoming.translationTargetLanguage ?: existing.translationTargetLanguage
+            val nextTransLang = if (incoming.hasTranslation || !sameTranslationTarget(existing, incoming)) {
+                incoming.translationLanguage
+            } else {
+                existing.translationLanguage ?: incoming.translationLanguage
+            }
+            songs[id] = toCached(
+                song = enriched,
+                source = source,
+                now = now,
+                agentSummary = nextSummary,
+                translationTargetLanguage = nextTargetLang,
+                translationLanguage = nextTransLang,
+            )
             if (id == currentId) sendCurrent()
             return
         }
-        if (!shouldAccept(existing, incoming, now)) return
+        if (rejectReason != null && existing != null) {
+            if (id == currentId) {
+                onDecision?.invoke(
+                    "lyricon: drop song=$id incoming=[${snapshotSummary(incoming)}] " +
+                        "kept=[${snapshotSummary(existing)}] reason=$rejectReason"
+                )
+            }
+            return
+        }
         songs[id] = incoming
         if (id == currentId) sendCurrent()
     }
@@ -127,15 +208,25 @@ internal class LyriconSongState(
             else line.copy(translation = text)
         }
         if (merged == lines) return
-        songs[id] = toCached(existing.song.copy(lyrics = merged), existing.source, clock(), existing.agentSummary)
+        songs[id] = toCached(
+            song = existing.song.copy(lyrics = merged),
+            source = existing.source,
+            now = clock(),
+            agentSummary = existing.agentSummary,
+            translationTargetLanguage = existing.translationTargetLanguage,
+            translationLanguage = existing.translationLanguage,
+        )
         if (id == currentId) sendCurrent()
     }
 
-    private fun shouldAccept(existing: CachedLyrics?, incoming: CachedLyrics, now: Long): Boolean {
-        if (existing == null) return true
+    /** 返回拒收原因；返回 null 表示允许更新缓存。 */
+    private fun evaluateAcceptance(existing: CachedLyrics?, incoming: CachedLyrics, now: Long): String? {
+        if (existing == null) return null
         val existingNonEmpty = !existing.song.lyrics.isNullOrEmpty()
         val incomingEmpty = incoming.song.lyrics.isNullOrEmpty()
-        if (existingNonEmpty && incomingEmpty) return false
+        if (existingNonEmpty && incomingEmpty) return "incoming_empty"
+        // 翻译目标语言切换时允许同曲正常刷新，避免防降级规则误拦截。
+        if (!sameTranslationTarget(existing, incoming)) return null
 
         val withinRaceWindow = (now - existing.updatedAtMs) in 0..RACE_WINDOW_MS
         val losesTranslation = existing.hasTranslation && !incoming.hasTranslation
@@ -147,7 +238,9 @@ internal class LyriconSongState(
         // Same text with a lower translation ratio is always a downgrade,
         // whichever source it arrives from (partial -> fuller is the
         // upgrade path above; fuller -> partial must not churn back).
-        if (sameContent && incoming.translationRatio < existing.translationRatio) return false
+        if (sameContent && incoming.translationRatio < existing.translationRatio) {
+            return "lower_translation_ratio"
+        }
 
         return when (incoming.source) {
             LyriconLyricSource.REQUEST_MODEL -> {
@@ -156,46 +249,54 @@ internal class LyriconSongState(
                     // after an installed/UI snapshot already landed without translation.
                     // Let that retry upgrade the same text with translation, but
                     // never replace different lyrics or lose existing word timing.
-                    // Ratio, not mere presence: a partial translation
-                    // (e.g. 14/56) must still accept the fuller retry.
-                    return sameContent &&
-                        incoming.translationRatio > existing.translationRatio &&
-                        !losesWordTiming
+                    if (!sameContent) return "req_diff_text_over_${existing.source.tag}"
+                    if (incoming.translationRatio <= existing.translationRatio) return "req_no_translation_upgrade"
+                    if (losesWordTiming) return "req_loses_word_timing"
+                    return null
                 }
-                if (sameContent && isDowngrade) return false
-                !(withinRaceWindow && isDowngrade)
+                if (losesTranslation) return "req_downgrade_translation"
+                if (sameContent && isDowngrade) return "req_same_text_downgrade"
+                if (withinRaceWindow && isDowngrade) return "req_race_downgrade"
+                null
             }
             LyriconLyricSource.UI_BUILD -> {
-                // buildTimeRangeToLyricsMap on Apple Music's UI ViewModel runs before
-                // PlayerLyricsViewFragment selects the translation language, so src=ui
-                // routinely arrives with translated=0 seconds after src=inst. Never let
-                // UI_BUILD downgrade or churn an already-installed snapshot.
-                if (existing.source == LyriconLyricSource.INSTALLED) {
-                    if (isDowngrade) return false
-                    if (sameContent &&
-                        incoming.translationRatio <= existing.translationRatio) return false
-                    return true
+                // AM++ 1.7.6 独立播放器下无 src=inst，带翻译快照可能来自 src=req；
+                // 禁止无翻译或低覆盖率的 src=ui 覆写已缓存的 INSTALLED / REQUEST_MODEL 翻译。
+                if (existing.source == LyriconLyricSource.INSTALLED ||
+                    existing.source == LyriconLyricSource.REQUEST_MODEL) {
+                    if (isDowngrade) return "ui_downgrade_over_${existing.source.tag}"
+                    if (sameContent && incoming.translationRatio <= existing.translationRatio) {
+                        return "ui_no_upgrade_over_${existing.source.tag}"
+                    }
+                    return null
                 }
-                if (sameContent && isDowngrade) return false
-                !(withinRaceWindow && isDowngrade)
+                if (sameContent && isDowngrade) return "ui_same_text_downgrade"
+                if (withinRaceWindow && isDowngrade) return "ui_race_downgrade"
+                null
             }
             LyriconLyricSource.INSTALLED -> {
                 if (existing.source == LyriconLyricSource.INSTALLED) {
-                    if (sameContent && isDowngrade) return false
-                    // A translated replacement install can be followed within
-                    // milliseconds by the host installing its own untranslated
-                    // native lyrics (different line count, so sameContent is
-                    // false). That stale install must not wipe translation or
-                    // word timing; genuine replacements after the race window
-                    // still update.
-                    if (withinRaceWindow && isDowngrade) return false
-                    return true
+                    if (sameContent && isDowngrade) return "inst_same_text_downgrade"
+                    if (withinRaceWindow && isDowngrade) return "inst_race_downgrade"
+                    return null
                 }
-                if (sameContent && isDowngrade) return false
-                !(withinRaceWindow && isDowngrade)
+                if (sameContent && isDowngrade) return "inst_same_text_downgrade"
+                if (withinRaceWindow && isDowngrade) return "inst_race_downgrade"
+                null
             }
         }
     }
+
+    private fun sameTranslationTarget(existing: CachedLyrics, incoming: CachedLyrics): Boolean {
+        val a = existing.translationTargetLanguage
+        val b = incoming.translationTargetLanguage
+        if (a == null || b == null) return true
+        return a == b
+    }
+
+    private fun snapshotSummary(cached: CachedLyrics): String =
+        "src=${cached.source.tag} translated=${cached.translatedCount}/${cached.lineCount} " +
+            "transLang=${cached.translationLanguage ?: "none"}"
 
     private fun mergeMissingRoma(target: Song, donor: Song): Song? {
         val targetLines = target.lyrics.orEmpty()
@@ -234,14 +335,28 @@ internal class LyriconSongState(
         val lb = b.lyrics.orEmpty()
         if (la.size != lb.size) return false
         for (i in la.indices) {
-            if (la[i].text != lb[i].text) return false
+            if (normalizeLyricLineText(la[i].text) != normalizeLyricLineText(lb[i].text)) return false
         }
         return true
     }
 
-    private fun toCached(song: Song, source: LyriconLyricSource, now: Long, agentSummary: String?): CachedLyrics {
+    private fun normalizeLyricLineText(text: String?): String =
+        text?.trim()?.replace(MULTI_SPACE_REGEX, " ").orEmpty()
+
+    private fun normalizeLangKey(lang: String?): String? =
+        lang?.trim()?.replace('_', '-')?.lowercase()?.takeIf { it.isNotEmpty() }
+
+    private fun toCached(
+        song: Song,
+        source: LyriconLyricSource,
+        now: Long,
+        agentSummary: String?,
+        translationTargetLanguage: String?,
+        translationLanguage: String?,
+    ): CachedLyrics {
         val lines = song.lyrics.orEmpty()
-        val hasTranslation = lines.any { !it.translation.isNullOrBlank() }
+        val translatedCount = lines.count { !it.translation.isNullOrBlank() }
+        val hasTranslation = translatedCount > 0
         val hasRoma = lines.any { !it.roma.isNullOrBlank() }
         val hasRightAligned = lines.any { it.isAlignedRight }
         return CachedLyrics(
@@ -252,7 +367,11 @@ internal class LyriconSongState(
             hasRoma = hasRoma,
             hasRightAligned = hasRightAligned,
             agentSummary = agentSummary,
-            translationRatio = if (lines.isEmpty()) 0f else lines.count { !it.translation.isNullOrBlank() }.toFloat() / lines.size,
+            translationTargetLanguage = translationTargetLanguage,
+            translationLanguage = translationLanguage,
+            translatedCount = translatedCount,
+            lineCount = lines.size,
+            translationRatio = if (lines.isEmpty()) 0f else translatedCount.toFloat() / lines.size,
             romaRatio = if (lines.isEmpty()) 0f else lines.count { !it.roma.isNullOrBlank() }.toFloat() / lines.size,
             subtitleRatio = if (lines.isEmpty()) 0f else lines.count {
                 !it.translation.isNullOrBlank() || !it.roma.isNullOrBlank()
@@ -271,5 +390,6 @@ internal class LyriconSongState(
 
     companion object {
         internal const val RACE_WINDOW_MS = 2_000L
+        private val MULTI_SPACE_REGEX = Regex("\\s+")
     }
 }

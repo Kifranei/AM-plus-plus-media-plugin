@@ -246,6 +246,75 @@ class LyriconNativeSongParserTest {
         )
     }
 
+    @Test fun `translation language helpers normalize underscore locale tags`() {
+        assertEquals(
+            "zh_Hans",
+            pickTranslationLanguage("zh_CN", listOf("ja_Latn", "zh_Hans", "zh_Hant")),
+        )
+        assertEquals(
+            "zh-Hans-CN",
+            pickTranslationLanguage("zh_Hans_CN", listOf("ja_Latn", "zh-Hans-CN")),
+        )
+        assertEquals(
+            "zh-Hant",
+            pickTranslationLanguage("zh_TW", listOf("ja_Latn", "zh-Hans", "zh-Hant")),
+        )
+        assertEquals(
+            "en-US",
+            pickTranslationLanguage("en_US", listOf("ja-Latn", "en-US")),
+        )
+        assertNull(pickTranslationLanguage("zh_CN", listOf("ja_Latn", "en_Latn")))
+        assertEquals("zh-Hans", fallbackTranslationCandidates("zh_CN").first())
+        assertEquals("zh-Hant", fallbackTranslationCandidates("zh_TW").first())
+        assertEquals(listOf("en"), fallbackTranslationCandidates("en_US"))
+    }
+
+    @Test fun `request model tracker retains recent transient models and clears evicted or closed ones`() {
+        val primary = Any()
+        val m1 = Any()
+        val m2 = Any()
+        val m3 = Any()
+        val m4 = Any()
+        val cleared = mutableListOf<Any>()
+        val tracker = LyriconRequestModelTracker(
+            primaryModel = primary,
+            maxRetainedTransient = 3,
+            clearModel = cleared::add,
+        )
+        assertTrue(tracker.isRequestModel(primary))
+        assertFalse(tracker.isRequestModel(Any()))
+
+        tracker.registerTransient(m1)
+        tracker.registerTransient(m2)
+        tracker.registerTransient(m3)
+        assertTrue(cleared.isEmpty())
+        assertTrue(tracker.isRequestModel(m1))
+        assertTrue(tracker.isRequestModel(m3))
+
+        // 加入第 4 个实例时弹出并清理最旧的 m1，但仍通过弱引用识别 m1 刚迟到的回调。
+        tracker.registerTransient(m4)
+        assertEquals(listOf(m1), cleared)
+        assertTrue(tracker.isRequestModel(m1))
+        assertTrue(tracker.isRequestModel(m4))
+
+        tracker.clearAll()
+        assertEquals(listOf(m1, m2, m3, m4), cleared)
+        assertFalse(tracker.isRequestModel(m4))
+        assertTrue(tracker.isRequestModel(primary))
+    }
+
+    @Test fun `tcrrry notice gate debounces bursts caps retries per song and resets on song change`() {
+        val gate = TcrrryNoticeGate(cooldownMs = 1_500L, maxRequestsPerSong = 3)
+        assertEquals(TcrrryNoticeGate.Result.ALLOWED, gate.tryAcquire("1542953977", 1_000L))
+        assertEquals(TcrrryNoticeGate.Result.DEBOUNCED, gate.tryAcquire("1542953977", 2_000L))
+        assertEquals(TcrrryNoticeGate.Result.ALLOWED, gate.tryAcquire("1542953977", 2_500L))
+        assertEquals(TcrrryNoticeGate.Result.ALLOWED, gate.tryAcquire("1542953977", 4_000L))
+        assertEquals(TcrrryNoticeGate.Result.EXHAUSTED, gate.tryAcquire("1542953977", 10_000L))
+
+        gate.onSongChanged("6786550325")
+        assertEquals(TcrrryNoticeGate.Result.ALLOWED, gate.tryAcquire("6786550325", 10_100L))
+    }
+
     class Ptr(private val value: Any?) { fun get() = value }
     class Vector(vararg values: Any) {
         private val items = values.toList()
